@@ -1,0 +1,174 @@
+# rule-set
+
+!!! question "Since sing-box 1.8.0"
+
+### Rule count
+
+The Clash API `ruleCount` counts entries in `domain`, `domain_suffix`, `domain_keyword`,
+`domain_regex`, AdGuard domain rules, `source_ip_cidr`, and `ip_cidr`. Each entry counts as one;
+CIDRs are not expanded into individual IP addresses. Additional conditions such as ports
+do not reduce this count. Logical rules recursively sum their child counts, and the
+rule-set sums its top-level rule counts. Rules without domain or IP entries retain their
+existing condition-group count.
+
+Source lists are counted as supplied, including duplicates. Binary and memory-mapped
+rule-sets count the retained domain entries and normalized CIDR prefixes. Compilation
+can remove duplicates and merge IP networks, so these counts can be lower than the
+original source count. Entries in separate rules are counted separately.
+
+### Structure
+
+=== "Inline"
+
+    !!! question "Since sing-box 1.10.0"
+
+    ```json
+    {
+      "type": "inline", // optional
+      "tag": "",
+      "rules": []
+    }
+    ```
+
+=== "Local File"
+
+    ```json
+    {
+      "type": "local",
+      "tag": "", // or []
+      "format": "source", // or binary
+      "path": ""
+    }
+    ```
+
+=== "Remote File"
+
+    !!! info ""
+
+        Remote rule-set will be cached if `experimental.cache_file.enabled`.
+
+    ```json
+    {
+      "type": "remote",
+      "tag": "", // or []
+      "format": "source", // or binary
+      "path": "",
+      "url": "",
+      "http_client": "", // or {}
+      "update_interval": "",
+
+      // Deprecated
+
+      "download_detour": ""
+    }
+    ```
+
+### Fields
+
+#### type
+
+==Required==
+
+Type of rule-set, `local` or `remote`.
+
+#### tag
+
+==Required==
+
+Tag of rule-set.
+
+!!! question "Since sing-box 1.14.0"
+
+    `tag` also accepts a list of tags to define multiple rule-sets sharing other options at once.
+
+    The `{tag}` placeholder in `path`, `url` or `initial_path` is replaced by each tag,
+    and is required when multiple tags are set.
+
+    Multiple tags conflict with `type: inline`.
+
+### Inline Fields
+
+!!! question "Since sing-box 1.10.0"
+
+#### rules
+
+==Required==
+
+List of [Headless Rule](./headless-rule/).
+
+### Local or Remote Fields
+
+#### format
+
+==Required==
+
+Format of rule-set file, `source` or `binary`.
+
+Optional when `path` or `url` uses `json` or `srs` as extension.
+
+For remote rule-sets, the URL extension takes precedence over the path extension. An explicit `format` overrides both.
+
+#### path
+
+==Required for local rule-sets==
+
+!!! note ""
+
+    Will be automatically reloaded if file modified since sing-box 1.10.0.
+
+File path of rule-set.
+
+For remote rule-sets, downloaded content is stored at this path. When rule-set caching is enabled, `cache.db` also stores the content and metadata. If the file differs from the database, valid database content is used and the next update downloads the content again to repair the file. When the path is empty, the content is stored only in `cache.db`.
+
+Conflicts with `initial_path` for remote rule-sets.
+
+### Remote Fields
+
+#### url
+
+==Required==
+
+Download URL of rule-set.
+
+#### initial_path
+
+!!! question "Since sing-box 1.14.0"
+
+File path of the initial rule-set content.
+
+Requires rule-set caching in `cache.db`. It is read once at startup only when no cached rule-set is available, so startup is not blocked by the initial download. The rule-set is still updated in the background immediately after startup.
+
+Conflicts with `path`.
+
+#### http_client
+
+!!! question "Since sing-box 1.14.0"
+
+HTTP Client for downloading rule-set.
+
+See [HTTP Client Fields](/configuration/shared/http-client/) for details.
+
+When empty, the default HTTP client is used: the one named by
+[`default_http_client`](/configuration/route/#default_http_client), or the first top-level
+`http_clients` entry when `default_http_client` is empty.
+
+!!! failure "Implicit default deprecated in sing-box 1.14.0"
+
+    When neither `http_clients` nor `default_http_client` is configured, an implicit HTTP
+    client connecting through the default outbound is used. This implicit default is
+    deprecated in sing-box 1.14.0 and will be removed in sing-box 1.16.0; define
+    `http_clients` instead.
+
+#### update_interval
+
+Update interval of rule-set.
+
+`1d` will be used if empty.
+
+#### download_detour
+
+!!! failure "Deprecated in sing-box 1.14.0"
+
+    `download_detour` is deprecated in sing-box 1.14.0 and will be removed in sing-box 1.16.0, use `http_client` instead.
+
+Tag of the outbound to download rule-set.
