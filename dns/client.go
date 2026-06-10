@@ -294,17 +294,17 @@ func (c *Client) beginExchange(ctx context.Context, transport adapter.DNSTranspo
 		disableCache:    disableCache,
 	}
 	if !disableCache {
-		cacheKey := c.newCacheKey(transport, question, message, options)
-		operation.cacheKey = cacheKey
-		exchangeKey := dnsExchangeKey{dnsCacheKey: cacheKey, timeout: options.Timeout}
-		cond, loaded := c.cacheLock.LoadOrStore(exchangeKey, make(chan struct{}))
-		if !loaded {
-			operation.releaseCond = func() {
-				c.cacheLock.Delete(exchangeKey)
-				close(cond)
-			}
-		}
 		for {
+			cacheKey := c.newCacheKey(transport, question, message, options)
+			operation.cacheKey = cacheKey
+			exchangeKey := dnsExchangeKey{dnsCacheKey: cacheKey, timeout: options.Timeout}
+			cond, loaded := c.cacheLock.LoadOrStore(exchangeKey, make(chan struct{}))
+			if !loaded {
+				operation.releaseCond = func() {
+					c.cacheLock.Delete(exchangeKey)
+					close(cond)
+				}
+			}
 			response, ttl, isStale := c.loadResponse(cacheKey)
 			if response != nil && (!isStale || !options.DisableOptimisticCache) {
 				operation.release()
@@ -338,9 +338,7 @@ func (c *Client) beginExchange(ctx context.Context, transport adapter.DNSTranspo
 			if err != nil {
 				return nil, nil, exchangeDone, err
 			}
-			cacheKey = c.newCacheKey(transport, question, message, options)
-			operation.cacheKey = cacheKey
-			loaded = false
+			// Rejoin deduplication under the current environment before retrying.
 		}
 	}
 
@@ -636,6 +634,10 @@ func (c *Client) loadPersistentResponse(key dnsCacheKey) (*dns.Msg, int, bool) {
 	response := new(dns.Msg)
 	err := response.Unpack(rawMessage)
 	if err != nil {
+		if c.logger != nil {
+			c.logger.Warn("load persistent DNS cache for ", key.Name, ": unpack failed: ", err)
+		}
+		c.dnsCache.DeleteDNSCache(key.persistentName(), key.Name, key.Qtype, rawMessage)
 		return nil, 0, false
 	}
 	if c.disableExpire {
