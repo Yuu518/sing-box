@@ -147,7 +147,7 @@ func (r *Router) routeConnection(ctx context.Context, conn net.Conn, metadata ad
 	if selectedRule == nil {
 		selectedOutbound = r.outbound.Default()
 	}
-	chain, err := resolveOutbound(selectedOutbound, N.NetworkTCP)
+	chain, attachers, err := resolveOutbound(selectedOutbound, N.NetworkTCP)
 	if err != nil {
 		buf.ReleaseMulti(buffers)
 		return err
@@ -164,7 +164,11 @@ func (r *Router) routeConnection(ctx context.Context, conn net.Conn, metadata ad
 		conn = tracker.RoutedConnection(ctx, conn, metadata, selectedRule, selectedOutbound)
 	}
 	ctx = interrupt.ContextWithIsExternalConnection(ctx, true)
-	onClose = registerInterrupt(chain, conn, onClose)
+	onClose, err = registerInterrupt(attachers, conn, onClose)
+	if err != nil {
+		N.CloseOnHandshakeFailure(conn, onClose, err)
+		return nil
+	}
 	outbound := chain[len(chain)-1]
 	if outboundHandler, isHandler := outbound.(adapter.ConnectionHandler); isHandler {
 		outboundHandler.NewConnection(ctx, conn, metadata, onClose)
@@ -174,42 +178,67 @@ func (r *Router) routeConnection(ctx context.Context, conn net.Conn, metadata ad
 	return nil
 }
 
-func resolveOutbound(outbound adapter.Outbound, network string) ([]adapter.Outbound, error) {
-	chain := []adapter.Outbound{outbound}
-	for {
-		group, isGroup := outbound.(adapter.OutboundGroup)
+func resolveOutbound(outbound adapter.Outbound, network string) ([]adapter.Outbound, connectionAttachers, error) {
+	var chain []adapter.Outbound
+	var attachers connectionAttachers
+	var last adapter.Outbound
+	var resolve func(adapter.Outbound) adapter.Outbound
+	resolve = func(member adapter.Outbound) adapter.Outbound {
+		if member == nil {
+			return nil
+		}
+		last = member
+		group, isGroup := member.(adapter.OutboundGroup)
 		if !isGroup {
-			break
+			if !common.Contains(member.Network(), network) {
+				return nil
+			}
+			chain = append(chain, member)
+			return member
 		}
-		outbound = group.Selected(network)
-		if outbound == nil {
-			return nil, E.New(strings.ToUpper(network), " is not supported by outbound: ", group.Tag())
+		var leaf adapter.Outbound
+		var attach adapter.ConnectionAttacher
+		if tracked, ok := group.(adapter.OutboundGroupWithConnectionSelection); ok {
+			leaf, attach = tracked.SelectForConnection(network, resolve)
+		} else {
+			leaf = resolve(group.Selected(network))
+			attach = group.AttachConnection
 		}
-		chain = append(chain, outbound)
+		if leaf != nil {
+			chain = append(chain, member)
+			attachers = append(attachers, attach)
+		}
+		return leaf
 	}
-	if !common.Contains(outbound.Network(), network) {
-		return nil, E.New(strings.ToUpper(network), " is not supported by outbound: ", outbound.Tag())
+	if resolve(outbound) == nil {
+		if last == nil {
+			return nil, nil, E.New("missing outbound")
+		}
+		return nil, nil, E.New(strings.ToUpper(network), " is not supported by outbound: ", last.Tag())
 	}
-	return chain, nil
+	slices.Reverse(chain)
+	return chain, attachers, nil
 }
 
-func registerInterrupt(chain []adapter.Outbound, closer io.Closer, onClose N.CloseHandlerFunc) N.CloseHandlerFunc {
-	var removers []func()
-	for _, outbound := range chain {
-		group, isGroup := outbound.(adapter.OutboundGroup)
-		if !isGroup {
-			continue
-		}
-		removers = append(removers, group.AttachConnection(closer))
+type connectionAttachers []adapter.ConnectionAttacher
+
+func (attachers connectionAttachers) attach(closer io.Closer) (func(), bool) {
+	detach := interrupt.CombineAttachers(attachers)(closer)
+	return detach, detach != nil
+}
+
+func registerInterrupt(attachers connectionAttachers, closer io.Closer, onClose N.CloseHandlerFunc) (N.CloseHandlerFunc, error) {
+	if len(attachers) == 0 {
+		return onClose, nil
 	}
-	if len(removers) == 0 {
-		return onClose
+	if len(attachers) > 1 {
+		closer = interrupt.OnceCloser(closer)
 	}
-	return N.AppendClose(onClose, func(it error) {
-		for _, remove := range removers {
-			remove()
-		}
-	})
+	detach, ok := attachers.attach(closer)
+	if !ok {
+		return onClose, net.ErrClosed
+	}
+	return N.AppendClose(onClose, func(it error) { detach() }), nil
 }
 
 func (r *Router) RoutePacketConnection(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext) error {
@@ -304,7 +333,7 @@ func (r *Router) routePacketConnection(ctx context.Context, conn N.PacketConn, m
 	if selectedRule == nil || selectReturn {
 		selectedOutbound = r.outbound.Default()
 	}
-	chain, err := resolveOutbound(selectedOutbound, N.NetworkUDP)
+	chain, attachers, err := resolveOutbound(selectedOutbound, N.NetworkUDP)
 	if err != nil {
 		N.ReleaseMultiPacketBuffer(packetBuffers)
 		return err
@@ -326,7 +355,11 @@ func (r *Router) routePacketConnection(ctx context.Context, conn N.PacketConn, m
 	}
 	onClose = r.wrapQUICSniffIdleCache(metadata, onClose)
 	ctx = interrupt.ContextWithIsExternalConnection(ctx, true)
-	onClose = registerInterrupt(chain, conn, onClose)
+	onClose, err = registerInterrupt(attachers, conn, onClose)
+	if err != nil {
+		N.CloseOnHandshakeFailure(conn, onClose, err)
+		return nil
+	}
 	outbound := chain[len(chain)-1]
 	if outboundHandler, isHandler := outbound.(adapter.PacketConnectionHandler); isHandler {
 		outboundHandler.NewPacketConnection(ctx, conn, metadata, onClose)
@@ -508,7 +541,7 @@ func (r *Router) preMatchFlow(ctx context.Context, metadata *adapter.InboundCont
 			return continueResult
 		}
 	}
-	chain, err := resolveOutbound(outbound, metadata.Network)
+	chain, attachers, err := resolveOutbound(outbound, metadata.Network)
 	if err != nil {
 		return continueResult
 	}
@@ -572,9 +605,8 @@ func (r *Router) preMatchFlow(ctx context.Context, metadata *adapter.InboundCont
 		r.logger.InfoContext(ctx, "pre-match: forward ", metadataCopy.Network, " connection from ", metadataCopy.Source, " to ", metadataCopy.Destination, " via outbound/", outbound.Type(), "[", outbound.Tag(), "]")
 		flowTrackers := make([]tun.FlowTracker, 0, len(r.trackers)+3)
 		flowTrackers = append(flowTrackers, adapter.NewFlowLogger(ctx, r.logger))
-		flowInterrupter := newFlowInterrupter(chain)
-		if flowInterrupter != nil {
-			flowTrackers = append(flowTrackers, flowInterrupter)
+		if len(attachers) > 0 {
+			flowTrackers = append(flowTrackers, &flowInterrupter{attachers: attachers})
 		}
 		if onClose := r.wrapQUICSniffIdleCache(metadataCopy, nil); onClose != nil {
 			flowTrackers = append(flowTrackers, &flowCloseCallback{onClose: N.OnceClose(onClose)})

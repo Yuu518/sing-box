@@ -8,6 +8,7 @@ import (
 	"time"
 
 	E "github.com/sagernet/sing/common/exceptions"
+	M "github.com/sagernet/sing/common/metadata"
 	"github.com/sagernet/sing/common/varbin"
 )
 
@@ -152,12 +153,28 @@ func (s *SavedBinary) UnmarshalBinary(data []byte) error {
 type OutboundGroup interface {
 	Outbound
 	All() []string
+	// Member returns the member outbound with the tag. Members may not be
+	// registered in the OutboundManager.
+	Member(tag string) (Outbound, bool)
 	Selected(network string) Outbound
 	AttachConnection(closer io.Closer) (detach func())
+}
+
+type ConnectionAttacher func(closer io.Closer) (detach func())
+
+type OutboundGroupWithConnectionSelection interface {
+	OutboundGroup
+	SelectForConnection(network string, resolve func(Outbound) Outbound) (Outbound, ConnectionAttacher)
 }
 
 type URLTestGroup interface {
 	OutboundGroup
 	URLTest(ctx context.Context) (map[string]uint16, error)
 	PerformUpdateCheck()
+}
+
+type OutboundHealthChecker interface {
+	// CheckOutbound reports that a network connection through outbound to
+	// destination failed.
+	CheckOutbound(outbound Outbound, network string, destination M.Socksaddr)
 }

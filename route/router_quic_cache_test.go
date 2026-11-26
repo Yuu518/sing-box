@@ -65,7 +65,9 @@ func TestRouterQUICSniffCacheInterrupt(t *testing.T) {
 					require.Equal(t, !testCase.closedCache, loaded)
 				}
 			}
-			conn.onClose = registerInterrupt([]adapter.Outbound{outer, inner}, conn, router.wrapQUICSniffIdleCache(metadata, parent))
+			var err error
+			conn.onClose, err = registerInterrupt(connectionAttachers{outer.AttachConnection, inner.AttachConnection}, conn, router.wrapQUICSniffIdleCache(metadata, parent))
+			require.NoError(t, err)
 			if testCase.closedCache {
 				router.quicSniffCache.Close()
 			}
@@ -96,7 +98,7 @@ func TestRouterQUICSniffCacheHandshakeResponseFailure(t *testing.T) {
 	conn := &quicClosePacketConn{handshakeErr: handshakeErr}
 	remote := &quicCloseRemotePacketConn{}
 	parentCalls := 0
-	onClose := registerInterrupt([]adapter.Outbound{group}, conn, router.wrapQUICSniffIdleCache(metadata, func(err error) {
+	onClose, err := registerInterrupt(connectionAttachers{group.AttachConnection}, conn, router.wrapQUICSniffIdleCache(metadata, func(err error) {
 		parentCalls++
 		require.ErrorIs(t, err, handshakeErr)
 		require.Equal(t, 1, conn.closes)
@@ -106,6 +108,7 @@ func TestRouterQUICSniffCacheHandshakeResponseFailure(t *testing.T) {
 		require.True(t, loaded)
 		require.Equal(t, quicSniffEntry{domain: metadata.Domain, client: metadata.Client}, entry)
 	}))
+	require.NoError(t, err)
 	manager := NewConnectionManager(context.Background(), logger.NOP())
 	manager.NewPacketConnection(context.Background(), &quicCloseDialer{remote: remote}, conn, metadata, onClose)
 	require.Equal(t, 1, parentCalls)
