@@ -1,0 +1,117 @@
+package route
+
+import (
+	"context"
+	"io"
+	"net"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/adapter/outbound"
+	"github.com/sagernet/sing-box/common/urltest"
+	"github.com/sagernet/sing-box/log"
+	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing-box/protocol/group"
+	"github.com/sagernet/sing-tun"
+	N "github.com/sagernet/sing/common/network"
+	"github.com/sagernet/sing/service"
+
+	"github.com/stretchr/testify/require"
+)
+
+type routeInterruptCloser struct {
+	closed atomic.Bool
+}
+
+func (c *routeInterruptCloser) Close() error {
+	c.closed.Store(true)
+	return nil
+}
+
+type interruptTestFlowHandle func()
+
+func (h interruptTestFlowHandle) CloseFlow() {
+	h()
+}
+
+func TestNestedURLTestRouteAndFlowInterrupts(t *testing.T) {
+	leaf := func(tag string, networks ...string) adapter.Outbound {
+		return &stubRouteLeafOutbound{Adapter: outbound.NewAdapter("stub", tag, networks, nil)}
+	}
+	a := leaf("a", N.NetworkTCP)
+	b, c := leaf("b", N.NetworkTCP, N.NetworkUDP), leaf("c", N.NetworkTCP, N.NetworkUDP)
+	manager := &stubRouteOutboundManager{outbounds: []adapter.Outbound{a, b, c}}
+	ctx := service.ContextWithDefaultRegistry(context.Background())
+	service.MustRegister[adapter.OutboundManager](ctx, manager)
+	history := urltest.NewHistoryStorage()
+	service.MustRegisterPtr(ctx, history)
+	newGroup := func(tag string, members ...string) *group.URLTest {
+		raw, err := group.NewURLTest(ctx, nil, log.NewNOPFactory().Logger(), tag, option.URLTestOutboundOptions{
+			Outbounds: members, Fallback: &option.URLTestFallbackOptions{Enabled: true}, InterruptExistConnections: true,
+		})
+		require.NoError(t, err)
+		urlGroup := raw.(*group.URLTest)
+		require.NoError(t, urlGroup.Start(adapter.StartStateStart, nil))
+		manager.outbounds = append(manager.outbounds, urlGroup)
+		return urlGroup
+	}
+	inner := newGroup("inner", "a", "b", "c")
+	outer := newGroup("outer", "inner")
+	for _, tag := range []string{"a", "b", "c"} {
+		history.StoreURLTestHistory(tag, &adapter.URLTestHistory{Time: time.Now(), Delay: 30})
+	}
+	inner.PerformUpdateCheck()
+	outer.PerformUpdateCheck()
+	resolve := func(network string, expected adapter.Outbound) connectionAttachers {
+		chain, attachers, err := resolveOutbound(outer, network)
+		require.NoError(t, err)
+		require.Equal(t, []adapter.Outbound{outer, inner, expected}, chain)
+		return attachers
+	}
+	register := func(attachers connectionAttachers, closer io.Closer) {
+		detach, err := registerInterrupt(attachers, closer, nil)
+		require.NoError(t, err)
+		t.Cleanup(func() { detach(nil) })
+	}
+	tcp := new(routeInterruptCloser)
+	register(resolve(N.NetworkTCP, a), tcp)
+	oldUDP := resolve(N.NetworkUDP, b)
+	packet := new(routeInterruptCloser)
+	register(oldUDP, packet)
+	flow := &flowInterrupter{attachers: oldUDP}
+	established := &multiFlowTracker{trackers: []tun.FlowTracker{flow}}
+	flowClosed := false
+	established.AttachFlow(interruptTestFlowHandle(func() {
+		flowClosed = true
+		established.CloseFlow(tun.FlowCloseReset)
+	}))
+
+	history.DeleteURLTestHistory("b")
+	inner.ReportFailure("b")
+	require.True(t, packet.closed.Load())
+	require.True(t, flowClosed)
+	require.False(t, tcp.closed.Load())
+	newUDP := new(routeInterruptCloser)
+	register(resolve(N.NetworkUDP, c), newUDP)
+	history.StoreURLTestHistory("b", &adapter.URLTestHistory{Time: time.Now(), Delay: 30})
+	inner.PerformUpdateCheck()
+	require.True(t, newUDP.closed.Load())
+	require.False(t, tcp.closed.Load())
+	require.Same(t, b, inner.Selected(N.NetworkUDP))
+	_, err := registerInterrupt(oldUDP, new(routeInterruptCloser), nil)
+	require.ErrorIs(t, err, net.ErrClosed)
+
+	late := &multiFlowTracker{trackers: []tun.FlowTracker{&flowInterrupter{attachers: oldUDP}}}
+	done := make(chan struct{})
+	go late.AttachFlow(interruptTestFlowHandle(func() {
+		late.CloseFlow(tun.FlowCloseReset)
+		close(done)
+	}))
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("late flow registration did not close")
+	}
+}

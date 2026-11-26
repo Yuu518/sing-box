@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
-	"github.com/sagernet/sing-box/common/urltest"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/protocol/group"
 	"github.com/sagernet/sing/common"
@@ -65,7 +64,11 @@ func proxyInfo(server *Server, detour adapter.Outbound) *badjson.JSONObject {
 	case C.TypeBlock:
 		clashType = "Reject"
 	default:
-		clashType = C.ProxyDisplayName(detour.Type())
+		if urlTest, isURLTest := detour.(*group.URLTest); isURLTest && urlTest.Fallback() {
+			clashType = "Fallback"
+		} else {
+			clashType = C.ProxyDisplayName(detour.Type())
+		}
 	}
 	info.Put("type", clashType)
 	info.Put("name", detour.Tag())
@@ -188,30 +191,6 @@ func updateProxy(w http.ResponseWriter, r *http.Request) {
 	render.NoContent(w, r)
 }
 
-func groupContains(outboundManager adapter.OutboundManager, outboundGroup adapter.OutboundGroup, tag string, visited map[string]bool) bool {
-	for _, memberTag := range outboundGroup.All() {
-		if memberTag == tag {
-			return true
-		}
-		member, loaded := outboundManager.Outbound(memberTag)
-		if !loaded {
-			continue
-		}
-		if group.RealTag(member, N.NetworkTCP) == tag {
-			return true
-		}
-		memberGroup, isGroup := member.(adapter.OutboundGroup)
-		if !isGroup || visited[memberTag] {
-			continue
-		}
-		visited[memberTag] = true
-		if groupContains(outboundManager, memberGroup, tag, visited) {
-			return true
-		}
-	}
-	return false
-}
-
 func getProxyDelay(server *Server) func(w http.ResponseWriter, r *http.Request) {
 	return func(w http.ResponseWriter, r *http.Request) {
 		query := r.URL.Query()
@@ -230,28 +209,7 @@ func getProxyDelay(server *Server) func(w http.ResponseWriter, r *http.Request) 
 		ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond*time.Duration(timeout))
 		defer cancel()
 
-		delay, err := urltest.URLTest(ctx, url, proxy)
-		defer func() {
-			realTag := group.RealTag(proxy, N.NetworkTCP)
-			if err != nil {
-				server.urlTestHistory.DeleteURLTestHistory(realTag)
-			} else {
-				server.urlTestHistory.StoreURLTestHistory(realTag, &adapter.URLTestHistory{
-					Time:  time.Now(),
-					Delay: delay,
-				})
-			}
-			for _, detour := range server.outbound.Outbounds() {
-				urlTestGroup, isURLTestGroup := detour.(adapter.URLTestGroup)
-				if !isURLTestGroup {
-					continue
-				}
-				if !groupContains(server.outbound, urlTestGroup, realTag, map[string]bool{detour.Tag(): true}) {
-					continue
-				}
-				urlTestGroup.PerformUpdateCheck()
-			}
-		}()
+		delay, err := group.TestOutbound(ctx, server.outbound, server.urlTestHistory, url, proxy)
 
 		if ctx.Err() != nil {
 			render.Status(r, http.StatusGatewayTimeout)

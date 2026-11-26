@@ -121,6 +121,11 @@ func (s *Selector) All() []string {
 	return s.tags
 }
 
+func (s *Selector) Member(tag string) (adapter.Outbound, bool) {
+	detour, loaded := s.outbounds[tag]
+	return detour, loaded
+}
+
 func (s *Selector) Selected(network string) adapter.Outbound {
 	return s.selected.Load()
 }
@@ -155,6 +160,9 @@ func (s *Selector) SelectOutbound(tag string) bool {
 		}
 	}
 	s.interruptGroup.Interrupt(s.interruptExternalConnections)
+	visitURLTestGroups(s.outbound, func(member string) bool { return member == s.Tag() }, func(group adapter.URLTestGroup) {
+		group.PerformUpdateCheck()
+	})
 	if s.history != nil {
 		s.history.NotifyUpdated()
 	}
@@ -177,15 +185,28 @@ func (s *Selector) ListenPacket(ctx context.Context, destination M.Socksaddr) (n
 	return s.interruptGroup.NewPacketConn(conn, interrupt.IsExternalConnectionFromContext(ctx)), nil
 }
 
-func RealTag(detour adapter.Outbound, network string) string {
-	for {
-		group, isGroup := detour.(adapter.OutboundGroup)
-		if !isGroup {
-			return detour.Tag()
-		}
-		detour = group.Selected(network)
-		if detour == nil {
-			return ""
+func selectedOutbound(detour adapter.Outbound, network string, touch bool) adapter.Outbound {
+	for detour != nil {
+		switch group := detour.(type) {
+		case *URLTest:
+			_, leaf := group.selectedMember(network, touch)
+			return leaf
+		case adapter.OutboundGroup:
+			detour = group.Selected(network)
+		default:
+			if !common.Contains(detour.Network(), network) {
+				return nil
+			}
+			return detour
 		}
 	}
+	return nil
+}
+
+func RealTag(detour adapter.Outbound, network string) string {
+	leaf := selectedOutbound(detour, network, false)
+	if leaf == nil {
+		return ""
+	}
+	return leaf.Tag()
 }
