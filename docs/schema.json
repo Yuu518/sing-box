@@ -13756,6 +13756,15 @@
               "type": "string",
               "x-tag-reference": "outbound"
             },
+            "url": {
+              "type": "string"
+            },
+            "interval": {
+              "$ref": "#/$defs/Duration"
+            },
+            "idle_timeout": {
+              "$ref": "#/$defs/Duration"
+            },
             "interrupt_exist_connections": {
               "type": "boolean"
             }
@@ -15534,6 +15543,9 @@
             },
             "interrupt_exist_connections": {
               "type": "boolean"
+            },
+            "fallback": {
+              "$ref": "#/$defs/URLTestFallbackOptions"
             }
           },
           "required": [
@@ -19031,6 +19043,18 @@
           "pattern": "^[-+]?(((\\d+(\\.\\d*)?|\\.\\d+)(ns|us|µs|μs|ms|s|m|h|d))+|0)$"
         }
       ]
+    },
+    "URLTestFallbackOptions": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "max_delay": {
+          "$ref": "#/$defs/Duration"
+        }
+      },
+      "additionalProperties": false
     },
     "USBIPDeviceMatch": {
       "type": "object",
