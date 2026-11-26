@@ -11,6 +11,9 @@
     "proxy-c"
   ],
   "default": "proxy-c",
+  "url": "",
+  "interval": "",
+  "idle_timeout": "",
   "interrupt_exist_connections": false
 }
 ```
@@ -30,6 +33,22 @@ List of outbound tags to select.
 #### default
 
 The default outbound tag. The first outbound will be used if empty.
+
+#### url
+
+The URL to test. `https://www.gstatic.com/generate_204` will be used if empty.
+
+#### interval
+
+The test interval. Outbounds are tested only when set.
+
+Test results are shown in the Clash API. The selector never changes the selected outbound by itself.
+
+#### idle_timeout
+
+The idle timeout. `30m` will be used if empty.
+
+Periodic tests stop when the selector has not been used for this long, and resume on the next connection.
 
 #### interrupt_exist_connections
 
