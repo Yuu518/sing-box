@@ -3,9 +3,8 @@ package route
 import (
 	"sync"
 
-	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/common/interrupt"
 	"github.com/sagernet/sing-tun"
-	"github.com/sagernet/sing/common"
 	N "github.com/sagernet/sing/common/network"
 )
 
@@ -71,20 +70,9 @@ func (t *multiFlowTracker) CloseFlow(reason tun.FlowCloseReason) {
 }
 
 type flowInterrupter struct {
-	groups   []adapter.OutboundGroup
-	removers []func()
-	closed   bool
-}
-
-func newFlowInterrupter(chain []adapter.Outbound) *flowInterrupter {
-	groups := common.FilterIsInstance(chain, func(it adapter.Outbound) (adapter.OutboundGroup, bool) {
-		group, isGroup := it.(adapter.OutboundGroup)
-		return group, isGroup
-	})
-	if len(groups) == 0 {
-		return nil
-	}
-	return &flowInterrupter{groups: groups}
+	attachers connectionAttachers
+	removers  []func()
+	closed    bool
 }
 
 type flowCloser struct {
@@ -100,10 +88,13 @@ func (t *flowInterrupter) AttachFlow(handle tun.FlowHandle) {
 	if t.closed {
 		return
 	}
-	closer := flowCloser{handle}
-	for _, group := range t.groups {
-		t.removers = append(t.removers, group.AttachConnection(closer))
+	closer := interrupt.OnceCloser(flowCloser{handle})
+	detach, ok := t.attachers.attach(closer)
+	if !ok {
+		go closer.Close()
+		return
 	}
+	t.removers = append(t.removers, detach)
 }
 
 func (t *flowInterrupter) CountForward(n int) {
