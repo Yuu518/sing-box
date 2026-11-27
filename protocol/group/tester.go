@@ -19,31 +19,38 @@ import (
 )
 
 type groupTester struct {
-	ctx           context.Context
-	outbound      adapter.OutboundManager
-	logger        log.Logger
-	history       *urltest.HistoryStorage
-	pause         pause.Manager
-	link          string
-	interval      time.Duration
-	idleTimeout   time.Duration
-	testFunc      urltest.TestFunc
-	membersAccess sync.RWMutex
-	outbounds     []adapter.Outbound
-	access        sync.Mutex
-	timer         *time.Timer
-	wakeAt        time.Time
-	nextCheck     time.Time
-	pauseCallback *list.Element[pause.Callback]
-	resumed       atomic.Bool
-	runningTest   atomic.Pointer[urlTestBatch]
-	started       atomic.Bool
-	closed        atomic.Bool
-	close         chan struct{}
-	lastActive    common.TypedValue[time.Time]
-	onResult      func(batch *urlTestBatch)
-	onTested      func()
-	onTick        func() time.Duration
+	ctx                context.Context
+	outbound           adapter.OutboundManager
+	logger             log.Logger
+	history            *urltest.HistoryStorage
+	pause              pause.Manager
+	self               adapter.Outbound
+	link               string
+	interval           time.Duration
+	idleTimeout        time.Duration
+	timeout            time.Duration
+	testFunc           urltest.TestFunc
+	membersAccess      sync.RWMutex
+	outbounds          []adapter.Outbound
+	access             sync.Mutex
+	timer              *time.Timer
+	wakeAt             time.Time
+	nextCheck          time.Time
+	pauseCallback      *list.Element[pause.Callback]
+	resumed            atomic.Bool
+	runningTest        atomic.Pointer[urlTestBatch]
+	refreshPending     atomic.Bool
+	started            atomic.Bool
+	closed             atomic.Bool
+	close              chan struct{}
+	lastActive         common.TypedValue[time.Time]
+	expectInitialCheck atomic.Bool
+	initialCheckOnce   sync.Once
+	initialCheckDone   chan struct{}
+	onResult           func(batch *urlTestBatch)
+	onTested           func()
+	onTick             func() time.Duration
+	onMembersChanged   func()
 }
 
 func newGroupTester(ctx context.Context, outboundManager adapter.OutboundManager, logger log.Logger, outbounds []adapter.Outbound, link string, interval time.Duration, idleTimeout time.Duration) (*groupTester, error) {
@@ -61,26 +68,83 @@ func newGroupTester(ctx context.Context, outboundManager adapter.OutboundManager
 		return nil, E.New("missing URL test history storage")
 	}
 	return &groupTester{
-		ctx:         ctx,
-		outbound:    outboundManager,
-		logger:      logger,
-		history:     history,
-		pause:       service.FromContext[pause.Manager](ctx),
-		link:        link,
-		interval:    interval,
-		idleTimeout: idleTimeout,
-		testFunc:    urltest.URLTest,
-		outbounds:   outbounds,
-		close:       make(chan struct{}),
+		ctx:              ctx,
+		outbound:         outboundManager,
+		logger:           logger,
+		history:          history,
+		pause:            service.FromContext[pause.Manager](ctx),
+		link:             link,
+		interval:         interval,
+		idleTimeout:      idleTimeout,
+		timeout:          C.TCPTimeout,
+		testFunc:         urltest.URLTest,
+		outbounds:        outbounds,
+		close:            make(chan struct{}),
+		initialCheckDone: make(chan struct{}),
 	}, nil
 }
 
 func (t *groupTester) PostStart() {
 	t.access.Lock()
 	defer t.access.Unlock()
+	t.expectInitialCheck.Store(true)
 	t.started.Store(true)
 	t.lastActive.Store(time.Now())
 	go t.CheckOutbounds(t.ctx, false)
+}
+
+func (t *groupTester) prepareInitialCheck() {
+	t.expectInitialCheck.Store(true)
+}
+
+func (t *groupTester) markInitialCheckDone() {
+	t.initialCheckOnce.Do(func() {
+		close(t.initialCheckDone)
+	})
+}
+
+func (t *groupTester) isInitialCheckPending() bool {
+	if !t.expectInitialCheck.Load() || t.closed.Load() {
+		return false
+	}
+	select {
+	case <-t.initialCheckDone:
+		return false
+	default:
+		return true
+	}
+}
+
+func (t *groupTester) waitInitialCheck(ctx context.Context) error {
+	if !t.expectInitialCheck.Load() || t.closed.Load() {
+		return nil
+	}
+	select {
+	case <-t.initialCheckDone:
+		return nil
+	case <-t.close:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (t *groupTester) ReplaceMembers(outbounds []adapter.Outbound) {
+	t.membersAccess.Lock()
+	t.outbounds = outbounds
+	t.membersAccess.Unlock()
+	if t.onMembersChanged != nil {
+		t.onMembersChanged()
+	}
+	if !t.started.Load() || t.closed.Load() || time.Since(t.lastActive.Load()) > t.idleTimeout {
+		return
+	}
+	if t.refreshPending.Swap(true) {
+		return
+	}
+	go func() {
+		_, _ = t.runTest(t.ctx, false, true)
+	}()
 }
 
 func (t *groupTester) Touch() {
@@ -148,6 +212,7 @@ func (t *groupTester) Close() error {
 	}
 	t.stopLoopLocked()
 	close(t.close)
+	t.markInitialCheckDone()
 	return nil
 }
 
@@ -219,6 +284,11 @@ func (t *groupTester) URLTest(ctx context.Context) (map[string]uint16, error) {
 }
 
 func (t *groupTester) urlTest(ctx context.Context, force bool) (map[string]uint16, error) {
+	return t.runTest(ctx, force, false)
+}
+
+func (t *groupTester) runTest(ctx context.Context, force bool, fresh bool) (map[string]uint16, error) {
+	var previous *urlTestBatch
 	for {
 		t.access.Lock()
 		running := t.runningTest.Load()
@@ -231,14 +301,24 @@ func (t *groupTester) urlTest(ctx context.Context, force bool) (map[string]uint1
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
-		if running.force || !force {
+		if !fresh && (running.force || !force) {
 			return maps.Clone(running.result), nil
 		}
+		previous = running
 	}
+	if fresh {
+		t.refreshPending.Store(false)
+	}
+	defer t.markInitialCheckDone()
 	b := newURLTestBatch(ctx, t.outbound, t.history, t.logger, t.testFunc)
+	b.self = t.self
+	b.timeout = t.timeout
 	b.onLeafResult = t.onResult
 	b.done = make(chan struct{})
 	b.force = force
+	if previous != nil {
+		b.testedAfter = previous.started
+	}
 	b.collect(t.loadMembers(), t.link, t.interval, force)
 	t.runningTest.Store(b)
 	t.access.Unlock()
@@ -250,6 +330,11 @@ func (t *groupTester) urlTest(ctx context.Context, force bool) (map[string]uint1
 	t.runningTest.Store(nil)
 	close(b.done)
 	t.access.Unlock()
+	if previous != nil {
+		merged := maps.Clone(previous.result)
+		maps.Copy(merged, result)
+		return merged, nil
+	}
 	return maps.Clone(result), nil
 }
 

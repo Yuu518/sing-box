@@ -95,6 +95,10 @@ func (g *stubRouteURLTestGroup) Selected(network string) adapter.Outbound {
 	return nil
 }
 
+func (g *stubRouteURLTestGroup) SelectedTag(network string) string {
+	return ""
+}
+
 func (g *stubRouteURLTestGroup) AttachConnection(closer io.Closer) func() {
 	return func() {}
 }
