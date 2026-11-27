@@ -602,21 +602,16 @@ func (s *StartedService) readGroups() *Groups {
 		g.Tag = iGroup.Tag()
 		g.Type = iGroup.Type()
 		_, g.Selectable = iGroup.(*group.Selector)
-		if selected := iGroup.Selected(N.NetworkTCP); selected != nil {
-			g.Selected = selected.Tag()
-		}
+		g.Selected = iGroup.SelectedTag(N.NetworkTCP)
 		if boxService.cacheFile != nil {
 			if isExpand, loaded := boxService.cacheFile.LoadGroupExpand(g.Tag); loaded {
 				g.IsExpand = isExpand
 			}
 		}
 
-		for _, itemTag := range iGroup.All() {
-			itemOutbound, isLoaded := group.ResolveMember(boxService.outboundManager, iGroup, itemTag)
-			if !isLoaded {
-				continue
-			}
-
+		itemTags, itemOutbounds := group.Members(iGroup)
+		for i, itemTag := range itemTags {
+			itemOutbound := itemOutbounds[i]
 			var item GroupItem
 			item.Tag = itemTag
 			item.Type = itemOutbound.Type()
@@ -725,6 +720,9 @@ func (s *StartedService) URLTest(ctx context.Context, request *URLTestRequest) (
 	outboundTag := request.OutboundTag
 	outbound, isLoaded := boxService.outboundManager.Outbound(outboundTag)
 	if !isLoaded {
+		outbound, isLoaded = adapter.ProviderOutbound(boxService.ctx, outboundTag)
+	}
+	if !isLoaded {
 		return nil, status.Error(codes.NotFound, "outbound not found: "+outboundTag)
 	}
 	historyStorage := boxService.urlTestHistoryStorage
@@ -733,10 +731,7 @@ func (s *StartedService) URLTest(ctx context.Context, request *URLTestRequest) (
 	if isURLTest {
 		go urlTest.CheckOutbounds()
 	} else if isOutboundGroup {
-		outbounds := common.FilterNotNil(common.Map(outboundGroup.All(), func(it string) adapter.Outbound {
-			itOutbound, _ := group.ResolveMember(boxService.outboundManager, outboundGroup, it)
-			return itOutbound
-		}))
+		_, outbounds := group.Members(outboundGroup)
 		go group.URLTestOutbounds(boxService.ctx, boxService.outboundManager, historyStorage, boxService.logFactory.Logger(), outbounds, "", 0, true)
 	} else {
 		go group.TestOutbound(boxService.ctx, historyStorage, "", outbound)
