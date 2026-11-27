@@ -29,6 +29,7 @@ type urlTestBatch struct {
 	outbound     adapter.OutboundManager
 	history      *urltest.HistoryStorage
 	logger       log.Logger
+	self         adapter.Outbound
 	batch        *batch.Batch[any]
 	checked      map[string]bool
 	inFlight     map[string]bool
@@ -117,13 +118,13 @@ func (b *urlTestBatch) collect(outbounds []adapter.Outbound, link string, interv
 		case adapter.OutboundGroup:
 			b.checked[tag] = true
 			b.groups = append(b.groups, nested)
-			if b.outbound != nil {
-				b.collect(common.FilterNotNil(common.Map(nested.All(), func(it string) adapter.Outbound {
-					member, _ := ResolveMember(b.outbound, nested, it)
-					return member
-				})), link, interval, force)
-			}
+			_, members := Members(nested)
+			b.collect(members, link, interval, force)
 		default:
+			if b.history.IsStale(detour) {
+				// A provider outbound replaced since the member list was loaded.
+				continue
+			}
 			history := b.history.LoadURLTestHistory(tag)
 			if !force && history != nil && time.Since(history.Time) < interval {
 				continue
@@ -165,6 +166,7 @@ func (b *urlTestBatch) run(link string, force bool) {
 		detour := task.detour
 		tag := task.tag
 		b.batch.Go(tag, func() (any, error) {
+			urltest.WaitDetourInitialCheck(b.ctx, b.outbound, nil, detour, b.self)
 			testResult, err := b.history.Probe(b.ctx, detour, link, urltest.ProbeOptions{Timeout: C.TCPTimeout, Test: b.urlTestFunc})
 			if err != nil || b.ctx.Err() != nil && testResult.Err != nil {
 				b.access.Lock()

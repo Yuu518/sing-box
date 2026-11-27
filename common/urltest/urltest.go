@@ -22,12 +22,20 @@ import (
 	"github.com/sagernet/sing/common/observable"
 )
 
+const retiredProviderOutboundTTL = 5 * time.Minute
+
+// HistoryStorage keeps URL test results by outbound tag. Provider outbounds share
+// tags across updates, so the storage also tracks which instance owns a provider
+// tag: results of a replaced or removed instance are ignored, and a replacement
+// starts without the previous instance's result.
 type HistoryStorage struct {
-	access      sync.RWMutex
-	results     map[string]historyEntry
-	retired     map[adapter.Outbound]time.Time
-	sequence    atomic.Uint64
-	updateHooks []*observable.Subscriber[struct{}]
+	access                   sync.RWMutex
+	results                  map[string]historyEntry
+	resetSequence            map[string]uint64
+	providerOutbounds        map[string]adapter.Outbound
+	retiredProviderOutbounds map[adapter.Outbound]time.Time
+	sequence                 atomic.Uint64
+	updateHooks              []*observable.Subscriber[struct{}]
 	probeScheduler
 }
 
@@ -46,38 +54,130 @@ type Result struct {
 
 func NewHistoryStorage() *HistoryStorage {
 	return &HistoryStorage{
-		results: make(map[string]historyEntry),
+		results:                  make(map[string]historyEntry),
+		resetSequence:            make(map[string]uint64),
+		providerOutbounds:        make(map[string]adapter.Outbound),
+		retiredProviderOutbounds: make(map[adapter.Outbound]time.Time),
 	}
 }
 
-// retiredOutboundLifetime is how long the results of a retired outbound are
-// still recognized and discarded: longer than any probe can run.
-const retiredOutboundLifetime = 5 * time.Minute
-
-// RetireOutbound marks an outbound instance as replaced or removed. Results of
-// probes or connection failures of it that arrive later are discarded, so they
-// cannot be stored for a new outbound that reuses its tag.
-func (s *HistoryStorage) RetireOutbound(outbound adapter.Outbound) {
+// AddProviderOutbound registers outbound as the owner of its tag. A previous owner
+// of the tag is retired and its result discarded.
+func (s *HistoryStorage) AddProviderOutbound(outbound adapter.Outbound) {
 	if s == nil || outbound == nil {
 		return
 	}
-	now := time.Now()
 	s.access.Lock()
 	defer s.access.Unlock()
-	if s.retired == nil {
-		s.retired = make(map[adapter.Outbound]time.Time)
+	tag := outbound.Tag()
+	previous, loaded := s.providerOutbounds[tag]
+	if loaded && previous == outbound {
+		return
 	}
-	for retired, at := range s.retired {
-		if now.Sub(at) > retiredOutboundLifetime {
-			delete(s.retired, retired)
-		}
+	now := time.Now()
+	s.pruneRetiredLocked(now)
+	if loaded {
+		s.retiredProviderOutbounds[previous] = now
 	}
-	s.retired[outbound] = now
+	delete(s.retiredProviderOutbounds, outbound)
+	s.providerOutbounds[tag] = outbound
+	if s.resetLocked(tag) {
+		s.notifyUpdated()
+	}
 }
 
-func (s *HistoryStorage) isRetiredLocked(outbound adapter.Outbound) bool {
-	at, retired := s.retired[outbound]
-	return retired && time.Since(at) <= retiredOutboundLifetime
+// RemoveProviderOutbound retires outbound and discards its result if it still owns
+// its tag.
+func (s *HistoryStorage) RemoveProviderOutbound(outbound adapter.Outbound) {
+	if s == nil || outbound == nil {
+		return
+	}
+	s.access.Lock()
+	defer s.access.Unlock()
+	tag := outbound.Tag()
+	if s.providerOutbounds[tag] != outbound {
+		return
+	}
+	delete(s.providerOutbounds, tag)
+	now := time.Now()
+	s.pruneRetiredLocked(now)
+	s.retiredProviderOutbounds[outbound] = now
+	s.resetLocked(tag)
+	s.notifyUpdated()
+}
+
+func (s *HistoryStorage) pruneRetiredLocked(now time.Time) {
+	for retired, removedAt := range s.retiredProviderOutbounds {
+		if now.Sub(removedAt) > retiredProviderOutboundTTL {
+			delete(s.retiredProviderOutbounds, retired)
+		}
+	}
+}
+
+// resetLocked forgets the result of tag and rejects probes that started before.
+func (s *HistoryStorage) resetLocked(tag string) bool {
+	_, found := s.results[tag]
+	delete(s.results, tag)
+	s.resetSequence[tag] = s.sequence.Add(1)
+	return found
+}
+
+// outboundTagLocked returns the tag that stores the result of outbound, or false if
+// outbound is a retired or replaced provider outbound.
+func (s *HistoryStorage) outboundTagLocked(outbound adapter.Outbound) (string, bool) {
+	if outbound == nil {
+		return "", false
+	}
+	if _, retired := s.retiredProviderOutbounds[outbound]; retired {
+		return "", false
+	}
+	tag := outbound.Tag()
+	if owner, loaded := s.providerOutbounds[tag]; loaded && owner != outbound {
+		return "", false
+	}
+	return tag, true
+}
+
+// IsStale reports whether outbound is a retired or replaced provider outbound, whose
+// results are ignored.
+func (s *HistoryStorage) IsStale(outbound adapter.Outbound) bool {
+	if s == nil || outbound == nil {
+		return false
+	}
+	s.access.RLock()
+	defer s.access.RUnlock()
+	_, ok := s.outboundTagLocked(outbound)
+	return !ok
+}
+
+func (s *HistoryStorage) LoadURLTestHistoryForOutbound(outbound adapter.Outbound) *adapter.URLTestHistory {
+	if s == nil || outbound == nil {
+		return nil
+	}
+	s.access.RLock()
+	defer s.access.RUnlock()
+	tag, ok := s.outboundTagLocked(outbound)
+	if !ok {
+		return nil
+	}
+	return s.results[tag].history
+}
+
+// StoreURLTestHistoryForOutbound stores the result of outbound, where nil marks it
+// unavailable. It returns false if outbound is a retired or replaced provider outbound.
+func (s *HistoryStorage) StoreURLTestHistoryForOutbound(outbound adapter.Outbound, history *adapter.URLTestHistory) bool {
+	if s == nil || outbound == nil {
+		return false
+	}
+	s.access.Lock()
+	defer s.access.Unlock()
+	tag, ok := s.outboundTagLocked(outbound)
+	if !ok {
+		return false
+	}
+	s.storeResultLocked(tag, s.sequence.Add(1), history)
+	s.notifyUpdated()
+	return true
 }
 
 func (s *HistoryStorage) AddUpdateHook(hook *observable.Subscriber[struct{}]) {
@@ -155,14 +255,16 @@ func (s *HistoryStorage) MarkURLTestUnavailable(tag string) bool {
 	return s.markUnavailableLocked(tag)
 }
 
-// MarkOutboundUnavailable marks the outbound unavailable unless it is retired.
+// MarkOutboundUnavailable marks outbound unavailable unless it is a retired or
+// replaced provider outbound.
 func (s *HistoryStorage) MarkOutboundUnavailable(outbound adapter.Outbound) bool {
 	s.access.Lock()
 	defer s.access.Unlock()
-	if s.isRetiredLocked(outbound) {
+	tag, ok := s.outboundTagLocked(outbound)
+	if !ok {
 		return false
 	}
-	return s.markUnavailableLocked(outbound.Tag())
+	return s.markUnavailableLocked(tag)
 }
 
 func (s *HistoryStorage) markUnavailableLocked(tag string) bool {
@@ -199,6 +301,7 @@ func (s *HistoryStorage) DeleteUnavailableURLTestHistory(filter func(tag string)
 }
 
 func (s *HistoryStorage) storeResultLocked(tag string, sequence uint64, history *adapter.URLTestHistory) {
+	delete(s.resetSequence, tag)
 	entry := s.results[tag]
 	switch {
 	case history == nil:
@@ -222,20 +325,21 @@ func (s *HistoryStorage) FinishProbe(tag string, sequence uint64, delay uint16, 
 	return s.finishProbeLocked(tag, sequence, delay, err)
 }
 
-// FinishOutboundProbe is FinishProbe for an outbound instance: the result is
-// discarded if the outbound was retired.
+// FinishOutboundProbe is FinishProbe for the result of outbound, which is ignored if
+// outbound is a retired or replaced provider outbound.
 func (s *HistoryStorage) FinishOutboundProbe(outbound adapter.Outbound, sequence uint64, delay uint16, err error) (applied bool, previous *adapter.URLTestHistory) {
 	s.access.Lock()
 	defer s.access.Unlock()
-	if s.isRetiredLocked(outbound) {
+	tag, ok := s.outboundTagLocked(outbound)
+	if !ok {
 		return false, nil
 	}
-	return s.finishProbeLocked(outbound.Tag(), sequence, delay, err)
+	return s.finishProbeLocked(tag, sequence, delay, err)
 }
 
 func (s *HistoryStorage) finishProbeLocked(tag string, sequence uint64, delay uint16, err error) (applied bool, previous *adapter.URLTestHistory) {
 	entry := s.results[tag]
-	if sequence <= entry.sequence {
+	if sequence <= entry.sequence || sequence <= s.resetSequence[tag] {
 		return false, nil
 	}
 	previous = entry.history
@@ -282,8 +386,8 @@ func (s *HistoryStorage) notifyUpdated() {
 func (s *HistoryStorage) Close() error {
 	s.closeProbes()
 	s.access.Lock()
-	defer s.access.Unlock()
 	s.updateHooks = nil
+	s.access.Unlock()
 	return nil
 }
 

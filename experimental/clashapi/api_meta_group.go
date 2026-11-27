@@ -82,10 +82,7 @@ func getGroupDelay(server *Server) func(w http.ResponseWriter, r *http.Request) 
 		if urlTestGroup, isURLTestGroup := outboundGroup.(adapter.URLTestGroup); isURLTestGroup {
 			result, err = urlTestGroup.URLTest(ctx)
 		} else {
-			outbounds := common.FilterNotNil(common.Map(outboundGroup.All(), func(it string) adapter.Outbound {
-				itOutbound, _ := group.ResolveMember(server.outbound, outboundGroup, it)
-				return itOutbound
-			}))
+			_, outbounds := group.Members(outboundGroup)
 			result = group.URLTestOutbounds(ctx, server.outbound, server.urlTestHistory, server.logger, outbounds, url, 0, true)
 		}
 

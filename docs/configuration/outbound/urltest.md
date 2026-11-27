@@ -10,9 +10,16 @@
     "proxy-b",
     "proxy-c"
   ],
+  "providers": [
+    "provider-a",
+    "provider-b",
+  ],
+  "exclude": "",
+  "include": "",
+  "use_all_providers": false,
   "url": "",
   "interval": "",
-  "tolerance": 0,
+  "tolerance": 50,
   "idle_timeout": "",
   "interrupt_exist_connections": false,
   "fallback": {
@@ -26,13 +33,27 @@
 
 #### outbounds
 
-==Required==
-
 List of outbound tags to test.
 
 When no known healthy outbound supports a network (TCP or UDP), the group can try an untested outbound that supports it. During a test run, the group waits for a candidate's pending test before switching to it. Once all eligible outbounds have failed, the group keeps its current selection until an outbound becomes available.
 
 When TCP connections through an outbound fail for 3 different destinations within 10 seconds, the group marks it unavailable and switches immediately instead of waiting for its health check. The health check result then decides whether the outbound is restored. A failed UDP connection only starts a health check, because the check itself uses TCP.
+
+#### providers
+
+List of [Provider](/configuration/provider) tags to test.
+
+#### exclude
+
+Exclude regular expression to filter `providers` nodes.
+
+#### include
+
+Include regular expression to filter `providers` nodes.
+
+#### use_all_providers
+
+Whether to use all providers for testing. `false` will be used if empty.
 
 #### url
 

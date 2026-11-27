@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sagernet/sing-box/common/interrupt"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 
@@ -275,13 +276,14 @@ func TestProbeCanceledByAllCallersStoresNothing(t *testing.T) {
 	require.False(t, history.LoadURLTestResults([]string{"a"})[0].Known)
 }
 
-func TestProbeDiscardsResultsOfRetiredOutbound(t *testing.T) {
+func TestProbeDiscardsResultsOfReplacedProviderOutbound(t *testing.T) {
 	history := NewHistoryStorage()
 	old := &probeStubOutbound{tag: "a"}
 	replacement := &probeStubOutbound{tag: "a"}
 	var calls atomic.Int32
 	started, release := make(chan struct{}, 1), make(chan struct{})
 	done := make(chan ProbeResult, 1)
+	history.AddProviderOutbound(old)
 	go func() {
 		result, _ := history.Probe(context.Background(), old, "", ProbeOptions{
 			Timeout: time.Minute,
@@ -293,7 +295,7 @@ func TestProbeDiscardsResultsOfRetiredOutbound(t *testing.T) {
 		done <- result
 	}()
 	<-started
-	history.RetireOutbound(old)
+	history.AddProviderOutbound(replacement)
 	result, err := history.Probe(context.Background(), replacement, "", ProbeOptions{
 		Timeout: time.Minute,
 		Test:    func(context.Context, string, N.Dialer) (uint16, error) { return 25, nil },
@@ -327,4 +329,21 @@ func TestProbeAfterCloseIsCanceled(t *testing.T) {
 	require.ErrorIs(t, result.Err, context.Canceled)
 	_, err := history.Probe(context.Background(), outbound, "", ProbeOptions{Timeout: time.Minute, Test: test})
 	require.ErrorIs(t, err, context.Canceled)
+}
+
+func TestProbeMarksURLTestConnections(t *testing.T) {
+	outbound := &probeStubOutbound{tag: "a"}
+	marked := func(ctx context.Context, _ string, _ N.Dialer) (uint16, error) {
+		if !interrupt.IsURLTestConnectionFromContext(ctx) {
+			return 0, errors.New("unmarked")
+		}
+		return 10, nil
+	}
+	history := NewHistoryStorage()
+	defer history.Close()
+	for _, storage := range []*HistoryStorage{history, nil} {
+		result, err := storage.Probe(context.Background(), outbound, "", ProbeOptions{Timeout: time.Minute, Test: marked})
+		require.NoError(t, err)
+		require.NoError(t, result.Err)
+	}
 }

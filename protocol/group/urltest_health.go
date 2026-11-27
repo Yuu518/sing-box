@@ -190,22 +190,13 @@ func visitURLTestGroups(manager adapter.OutboundManager, matches func(string) bo
 	}
 }
 
-// ResolveMember returns the member of group with the tag, looking it up in the
-// group first since members may not be registered in the manager.
-func ResolveMember(manager adapter.OutboundManager, group adapter.OutboundGroup, tag string) (adapter.Outbound, bool) {
-	if member, loaded := group.Member(tag); loaded {
-		return member, true
-	}
-	if manager == nil {
-		return nil, false
-	}
-	return manager.Outbound(tag)
-}
-
 // outboundExists reports whether an outbound with the tag is registered in the
-// manager or is a member of a registered group.
-func outboundExists(manager adapter.OutboundManager, tag string) bool {
+// manager, belongs to a provider or is a member of a registered group.
+func outboundExists(ctx context.Context, manager adapter.OutboundManager, tag string) bool {
 	if _, loaded := manager.Outbound(tag); loaded {
+		return true
+	}
+	if _, loaded := adapter.ProviderOutbound(ctx, tag); loaded {
 		return true
 	}
 	for _, outbound := range manager.Outbounds() {
@@ -218,12 +209,12 @@ func outboundExists(manager adapter.OutboundManager, tag string) bool {
 	return false
 }
 
-func groupContains(outboundManager adapter.OutboundManager, outboundGroup adapter.OutboundGroup, tag string, visited map[string]bool) bool {
+func groupContains(outboundGroup adapter.OutboundGroup, tag string, visited map[string]bool) bool {
 	for _, memberTag := range outboundGroup.All() {
 		if memberTag == tag {
 			return true
 		}
-		member, loaded := ResolveMember(outboundManager, outboundGroup, memberTag)
+		member, loaded := outboundGroup.Member(memberTag)
 		if !loaded {
 			continue
 		}
@@ -235,7 +226,7 @@ func groupContains(outboundManager adapter.OutboundManager, outboundGroup adapte
 			continue
 		}
 		visited[memberTag] = true
-		if groupContains(outboundManager, memberGroup, tag, visited) {
+		if groupContains(memberGroup, tag, visited) {
 			return true
 		}
 	}
@@ -292,7 +283,7 @@ func (g *URLTestGroup) pruneRemovedOutbounds() {
 		return
 	}
 	removed := func(tag string) bool {
-		return !outboundExists(g.outbound, tag)
+		return !outboundExists(g.ctx, g.outbound, tag)
 	}
 	g.history.DeleteUnavailableURLTestHistory(removed)
 	now := time.Now()

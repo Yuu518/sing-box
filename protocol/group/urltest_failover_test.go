@@ -52,6 +52,10 @@ func (g *stubGenericGroup) Selected(network string) adapter.Outbound {
 	return g.selected
 }
 
+func (g *stubGenericGroup) SelectedTag(network string) string {
+	return g.selected.Tag()
+}
+
 func (g *stubGenericGroup) AttachConnection(closer io.Closer) func() {
 	g.attached.Add(1)
 	remove := g.interruptGroup.Add(closer, true)

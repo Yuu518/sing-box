@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/common/interrupt"
 	N "github.com/sagernet/sing/common/network"
 )
 
@@ -108,7 +109,7 @@ func (s *HistoryStorage) Probe(ctx context.Context, outbound adapter.Outbound, l
 	}
 	timeout := options.Timeout
 	if s == nil {
-		testCtx, cancel := context.WithTimeout(ctx, timeout)
+		testCtx, cancel := context.WithTimeout(interrupt.ContextWithIsURLTestConnection(ctx), timeout)
 		defer cancel()
 		delay, err := test(testCtx, link, outbound)
 		return ProbeResult{Delay: delay, Err: err}, nil
@@ -134,7 +135,8 @@ func (s *HistoryStorage) Probe(ctx context.Context, outbound adapter.Outbound, l
 		call = nil
 	}
 	if call == nil {
-		probeCtx, cancel := context.WithCancelCause(context.WithoutCancel(ctx))
+		// Groups never interrupt URL test connections when they switch.
+		probeCtx, cancel := context.WithCancelCause(interrupt.ContextWithIsURLTestConnection(context.WithoutCancel(ctx)))
 		call = &probeCall{
 			done:     make(chan struct{}),
 			cancel:   cancel,

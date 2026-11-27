@@ -292,17 +292,13 @@ func (g *URLTestGroup) probeUnavailable(detour adapter.Outbound, parent *URLTest
 	}
 	visited[tag] = true
 	if group, ok := detour.(adapter.OutboundGroup); ok {
-		if g.outbound == nil {
-			return
-		}
 		owner := g
 		if nested, ok := group.(*URLTest); ok {
 			owner = nested.group
 		}
-		for _, memberTag := range group.All() {
-			if member, loaded := ResolveMember(g.outbound, group, memberTag); loaded {
-				owner.probeUnavailable(member, parent, visited, wait)
-			}
+		_, members := Members(group)
+		for _, member := range members {
+			owner.probeUnavailable(member, parent, visited, wait)
 		}
 		return
 	}
@@ -344,7 +340,7 @@ func (g *URLTestGroup) similarDelay(previous, current uint16) bool {
 }
 
 func (g *URLTestGroup) startProbe(leaf adapter.Outbound, recovery bool, parent *URLTestGroup) {
-	if g.closed.Load() || g.ctx.Err() != nil {
+	if g.closed.Load() || g.ctx.Err() != nil || g.history.IsStale(leaf) {
 		return
 	}
 	tag := leaf.Tag()
