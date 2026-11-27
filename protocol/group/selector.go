@@ -4,6 +4,8 @@ import (
 	"context"
 	"io"
 	"net"
+	"slices"
+	"sync"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -18,7 +20,10 @@ import (
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
+	"github.com/sagernet/sing/common/x/list"
 	"github.com/sagernet/sing/service"
+
+	"github.com/dlclark/regexp2/v2"
 )
 
 func RegisterSelector(registry *outbound.Registry) {
@@ -39,6 +44,7 @@ type Selector struct {
 	defaultTag                   string
 	outbounds                    map[string]adapter.Outbound
 	selected                     common.TypedValue[adapter.Outbound]
+	selectedTag                  string
 	history                      *urltest.HistoryStorage
 	interruptGroup               *interrupt.Group
 	interruptExternalConnections bool
@@ -46,6 +52,20 @@ type Selector struct {
 	interval                     time.Duration
 	idleTimeout                  time.Duration
 	tester                       *groupTester
+	stateAccess                  sync.RWMutex
+	providerAccess               sync.Mutex
+	selectionReady               bool
+
+	provider       adapter.ProviderManager
+	providers      map[string]adapter.Provider
+	outboundsCache map[string][]adapter.Outbound
+
+	providerTags    []string
+	exclude         *regexp2.Regexp
+	include         *regexp2.Regexp
+	useAllProviders bool
+
+	providerCallback *list.Element[adapter.ProviderUpdateCallback]
 }
 
 func NewSelector(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.SelectorOutboundOptions) (adapter.Outbound, error) {
@@ -54,7 +74,7 @@ func NewSelector(ctx context.Context, router adapter.Router, logger log.ContextL
 		return nil, err
 	}
 	outbound := &Selector{
-		Adapter:                      outbound.NewAdapter(C.TypeSelector, tag, nil, tags),
+		Adapter:                      outbound.NewAdapter(C.TypeSelector, tag, []string{N.NetworkTCP, N.NetworkUDP}, tags),
 		ctx:                          ctx,
 		outbound:                     service.FromContext[adapter.OutboundManager](ctx),
 		logger:                       logger,
@@ -66,6 +86,15 @@ func NewSelector(ctx context.Context, router adapter.Router, logger log.ContextL
 		link:                         options.URL,
 		interval:                     time.Duration(options.Interval),
 		idleTimeout:                  time.Duration(options.IdleTimeout),
+
+		provider:       service.FromContext[adapter.ProviderManager](ctx),
+		providers:      make(map[string]adapter.Provider),
+		outboundsCache: make(map[string][]adapter.Outbound),
+
+		providerTags:    options.Providers,
+		exclude:         options.Exclude.Build(),
+		include:         options.Include.Build(),
+		useAllProviders: options.UseAllProviders,
 	}
 	err = adapter.BindOutboundReference(ctx, options.Default, &outbound.defaultTag)
 	if err != nil {
@@ -85,72 +114,41 @@ func (s *Selector) Network() []string {
 func (s *Selector) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	switch stage {
 	case adapter.StartStateStart:
+		if scope != nil {
+			scope.Add(s.close)
+		}
 		return s.start()
+	case adapter.StartStatePostStart:
+		return s.postStart()
 	case adapter.StartStateStarted:
 		if s.tester != nil {
 			s.tester.PostStart()
-			scope.Add(s.tester.Close)
 		}
 	}
-	return nil
-}
-
-func (s *Selector) start() error {
-	outbounds := make([]adapter.Outbound, 0, len(s.tags))
-	for i, tag := range s.tags {
-		detour, loaded := s.outbound.Outbound(tag)
-		if !loaded {
-			return E.New("outbound ", i, " not found: ", tag)
-		}
-		s.outbounds[tag] = detour
-		outbounds = append(outbounds, detour)
-	}
-	if s.interval > 0 {
-		tester, err := newGroupTester(s.ctx, s.outbound, s.logger, outbounds, s.link, s.interval, s.idleTimeout)
-		if err != nil {
-			return err
-		}
-		s.tester = tester
-	}
-
-	if s.Tag() != "" {
-		cacheFile := service.FromContext[adapter.CacheFile](s.ctx)
-		if cacheFile != nil {
-			selected := cacheFile.LoadSelected(s.Tag())
-			if selected != "" {
-				detour, loaded := s.outbounds[selected]
-				if loaded {
-					s.selected.Store(detour)
-					return nil
-				}
-			}
-		}
-	}
-
-	if s.defaultTag != "" {
-		detour, loaded := s.outbounds[s.defaultTag]
-		if !loaded {
-			return E.New("default outbound not found: ", s.defaultTag)
-		}
-		s.selected.Store(detour)
-		return nil
-	}
-
-	s.selected.Store(s.outbounds[s.tags[0]])
 	return nil
 }
 
 func (s *Selector) All() []string {
-	return s.tags
+	s.stateAccess.RLock()
+	defer s.stateAccess.RUnlock()
+	return slices.Clone(s.tags)
 }
 
 func (s *Selector) Member(tag string) (adapter.Outbound, bool) {
+	s.stateAccess.RLock()
+	defer s.stateAccess.RUnlock()
 	detour, loaded := s.outbounds[tag]
 	return detour, loaded
 }
 
 func (s *Selector) Selected(network string) adapter.Outbound {
 	return s.selected.Load()
+}
+
+func (s *Selector) SelectedTag(network string) string {
+	s.stateAccess.RLock()
+	defer s.stateAccess.RUnlock()
+	return s.selectedTag
 }
 
 func (s *Selector) AttachConnection(closer io.Closer) func() {
@@ -165,19 +163,33 @@ func (s *Selector) touch() {
 }
 
 func (s *Selector) References() ([]string, []string) {
-	selected := s.selected.Load()
-	if selected == nil {
-		return s.tags[:1], nil
+	s.stateAccess.RLock()
+	defer s.stateAccess.RUnlock()
+	if s.selectedTag != "" {
+		return []string{s.selectedTag}, nil
 	}
-	return []string{selected.Tag()}, nil
+	if len(s.tags) > 0 {
+		return []string{s.tags[0]}, nil
+	}
+	return nil, nil
 }
 
 func (s *Selector) SelectOutbound(tag string) bool {
+	s.providerAccess.Lock()
+	s.stateAccess.Lock()
 	detour, loaded := s.outbounds[tag]
 	if !loaded {
+		s.stateAccess.Unlock()
+		s.providerAccess.Unlock()
 		return false
 	}
-	if s.selected.Swap(detour) == detour {
+	s.selectionReady = true
+	previousTag := s.selectedTag
+	s.selectedTag = tag
+	previous := s.selected.Swap(detour)
+	s.stateAccess.Unlock()
+	if previous == detour && previousTag == tag {
+		s.providerAccess.Unlock()
 		return true
 	}
 	if s.Tag() != "" {
@@ -189,9 +201,12 @@ func (s *Selector) SelectOutbound(tag string) bool {
 			}
 		}
 	}
-	s.interruptGroup.Interrupt(s.interruptExternalConnections)
-	if s.history != nil {
-		s.history.NotifyUpdated()
+	s.providerAccess.Unlock()
+	if previous != detour {
+		s.interruptGroup.Interrupt(s.interruptExternalConnections)
+		if s.history != nil {
+			s.history.NotifyUpdated()
+		}
 	}
 	return true
 }
@@ -202,7 +217,7 @@ func (s *Selector) DialContext(ctx context.Context, network string, destination 
 	if err != nil {
 		return nil, err
 	}
-	return s.interruptGroup.NewConn(conn, interrupt.IsExternalConnectionFromContext(ctx)), nil
+	return s.interruptGroup.NewConn(conn, interrupt.IsExternalConnectionFromContext(ctx), interrupt.IsUninterruptibleConnectionFromContext(ctx)), nil
 }
 
 func (s *Selector) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
@@ -211,7 +226,7 @@ func (s *Selector) ListenPacket(ctx context.Context, destination M.Socksaddr) (n
 	if err != nil {
 		return nil, err
 	}
-	return s.interruptGroup.NewPacketConn(conn, interrupt.IsExternalConnectionFromContext(ctx)), nil
+	return s.interruptGroup.NewPacketConn(conn, interrupt.IsExternalConnectionFromContext(ctx), interrupt.IsUninterruptibleConnectionFromContext(ctx)), nil
 }
 
 func selectedOutbound(detour adapter.Outbound, network string, touch bool) adapter.Outbound {

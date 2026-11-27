@@ -26,9 +26,12 @@ type urlTestBatch struct {
 	done         chan struct{}
 	force        bool
 	started      uint64
+	testedAfter  uint64
 	outbound     adapter.OutboundManager
 	history      *urltest.HistoryStorage
 	logger       log.Logger
+	self         adapter.Outbound
+	timeout      time.Duration
 	batch        *batch.Batch[any]
 	checked      map[adapter.Outbound]bool
 	inFlight     map[adapter.Outbound]bool
@@ -58,6 +61,7 @@ func newURLTestBatch(ctx context.Context, outboundManager adapter.OutboundManage
 		outbound:    outboundManager,
 		history:     history,
 		logger:      logger,
+		timeout:     C.TCPTimeout,
 		batch:       b,
 		checked:     make(map[adapter.Outbound]bool),
 		inFlight:    make(map[adapter.Outbound]bool),
@@ -103,15 +107,14 @@ func (b *urlTestBatch) collect(outbounds []adapter.Outbound, link string, interv
 		case adapter.OutboundGroup:
 			b.checked[detour] = true
 			b.groups = append(b.groups, nested)
-			if b.outbound != nil {
-				b.collect(common.FilterNotNil(common.Map(nested.All(), func(it string) adapter.Outbound {
-					member, _ := ResolveMember(b.outbound, nested, it)
-					return member
-				})), link, interval, force)
-			}
+			_, members := Members(nested)
+			b.collect(members, link, interval, force)
 		default:
 			history := b.history.LoadResult(detour, link).History
 			if !force && history != nil && time.Since(history.Time) < interval {
+				continue
+			}
+			if b.testedAfter > 0 && b.history.HasResultAfter(detour, link, b.testedAfter) {
 				continue
 			}
 			b.checked[detour] = true
@@ -145,7 +148,11 @@ func (b *urlTestBatch) run(link string, force bool) {
 		detour := task.detour
 		tag := task.tag
 		b.batch.Go(tag, func() (any, error) {
-			testResult, err := b.history.Probe(b.ctx, detour, link, urltest.ProbeOptions{Timeout: C.TCPTimeout, Test: b.urlTestFunc})
+			urltest.WaitDetourInitialCheck(b.ctx, b.outbound, nil, detour, b.self)
+			testResult, err := b.history.Probe(b.ctx, detour, link, urltest.ProbeOptions{Timeout: b.timeout, Test: b.urlTestFunc})
+			if err == nil && testResult.Inconclusive {
+				testResult, err = b.history.Probe(b.ctx, detour, link, urltest.ProbeOptions{Timeout: C.TCPTimeout, Test: b.urlTestFunc})
+			}
 			if err != nil || b.ctx.Err() != nil && testResult.Err != nil {
 				b.access.Lock()
 				delete(b.inFlight, detour)

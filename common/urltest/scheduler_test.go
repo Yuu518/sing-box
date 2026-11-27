@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sagernet/sing-box/common/interrupt"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 
@@ -376,4 +377,21 @@ func TestProbeAfterCloseIsCanceled(t *testing.T) {
 	require.ErrorIs(t, result.Err, context.Canceled)
 	_, err := history.Probe(context.Background(), outbound, "", ProbeOptions{Timeout: time.Minute, Test: test})
 	require.ErrorIs(t, err, context.Canceled)
+}
+
+func TestProbeMarksURLTestConnections(t *testing.T) {
+	outbound := &probeStubOutbound{tag: "a"}
+	marked := func(ctx context.Context, _ string, _ N.Dialer) (uint16, error) {
+		if !interrupt.IsURLTestConnectionFromContext(ctx) {
+			return 0, errors.New("unmarked")
+		}
+		return 10, nil
+	}
+	history := NewHistoryStorage()
+	defer history.Close()
+	for _, storage := range []*HistoryStorage{history, nil} {
+		result, err := storage.Probe(context.Background(), outbound, "", ProbeOptions{Timeout: time.Minute, Test: marked})
+		require.NoError(t, err)
+		require.NoError(t, result.Err)
+	}
 }

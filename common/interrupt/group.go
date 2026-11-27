@@ -18,6 +18,7 @@ type Group struct {
 type groupConnItem struct {
 	conn       io.Closer
 	isExternal bool
+	isProvider bool
 }
 
 type onceCloser struct {
@@ -41,12 +42,18 @@ func NewGroup() *Group {
 }
 
 func (g *Group) Add(closer io.Closer, isExternal bool) (remove func()) {
+	return g.add(closer, isExternal, false)
+}
+
+// add tracks closer in the group. Provider connections, such as subscription
+// downloads and URL tests, are closed with the group but never interrupted.
+func (g *Group) add(closer io.Closer, isExternal bool, isProvider bool) (remove func()) {
 	g.access.Lock()
 	defer g.access.Unlock()
 	if g.closed {
 		return nil
 	}
-	element := g.connections.PushBack(&groupConnItem{closer, isExternal})
+	element := g.connections.PushBack(&groupConnItem{closer, isExternal, isProvider})
 	return func() {
 		g.access.Lock()
 		defer g.access.Unlock()
@@ -56,19 +63,25 @@ func (g *Group) Add(closer io.Closer, isExternal bool) (remove func()) {
 
 // Attacher returns an Attacher that adds closers to the group.
 func (g *Group) Attacher(isExternal bool) Attacher {
+	return g.AttacherFor(isExternal, false)
+}
+
+// AttacherFor returns an Attacher that adds closers to the group, exempting provider
+// connections from Interrupt.
+func (g *Group) AttacherFor(isExternal bool, isProvider bool) Attacher {
 	return func(closer io.Closer) func() {
-		return g.Add(closer, isExternal)
+		return g.add(closer, isExternal, isProvider)
 	}
 }
 
 // NewConn tracks conn in the group until it is closed. It returns nil, leaving conn
 // open, if the group is closed.
-func (g *Group) NewConn(conn net.Conn, isExternal bool) net.Conn {
-	return AttachConn(conn, g.Attacher(isExternal))
+func (g *Group) NewConn(conn net.Conn, isExternal bool, isProvider bool) net.Conn {
+	return AttachConn(conn, g.AttacherFor(isExternal, isProvider))
 }
 
-func (g *Group) NewPacketConn(conn net.PacketConn, isExternal bool) net.PacketConn {
-	return AttachPacketConn(conn, g.Attacher(isExternal))
+func (g *Group) NewPacketConn(conn net.PacketConn, isExternal bool, isProvider bool) net.PacketConn {
+	return AttachPacketConn(conn, g.AttacherFor(isExternal, isProvider))
 }
 
 func (g *Group) Interrupt(interruptExternalConnections bool) {
@@ -88,7 +101,7 @@ func (g *Group) interrupt(interruptExternalConnections bool, closeGroup bool) {
 	var closers []io.Closer
 	for element := g.connections.Front(); element != nil; {
 		nextElement := element.Next()
-		if !element.Value.isExternal || interruptExternalConnections {
+		if closeGroup || !element.Value.isProvider && (!element.Value.isExternal || interruptExternalConnections) {
 			closers = append(closers, element.Value.conn)
 			g.connections.Remove(element)
 		}

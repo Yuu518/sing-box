@@ -61,6 +61,7 @@ type OutboundManager interface {
 	Outbound(tag string) (Outbound, bool)
 	BindReference(reference option.OutboundReference, tag *string) error
 	Default() Outbound
+	ProviderFallback() (Outbound, error)
 	Create(ctx context.Context, router Router, logger log.ContextLogger, tag string, outboundType string, options any) error
 }
 

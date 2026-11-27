@@ -181,17 +181,13 @@ func (g *URLTestGroup) probeUnavailable(detour adapter.Outbound, parent *URLTest
 	}
 	visited[detour] = true
 	if group, ok := detour.(adapter.OutboundGroup); ok {
-		if g.outbound == nil {
-			return
-		}
 		owner := g
 		if nested, ok := group.(*URLTest); ok {
 			owner = nested.group
 		}
-		for _, memberTag := range group.All() {
-			if member, loaded := ResolveMember(g.outbound, group, memberTag); loaded {
-				owner.probeUnavailable(member, parent, visited, wait)
-			}
+		_, members := Members(group)
+		for _, member := range members {
+			owner.probeUnavailable(member, parent, visited, wait)
 		}
 		return
 	}

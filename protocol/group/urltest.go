@@ -4,6 +4,8 @@ import (
 	"context"
 	"io"
 	"net"
+	"slices"
+	"sync"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -16,7 +18,10 @@ import (
 	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
+	"github.com/sagernet/sing/common/x/list"
 	"github.com/sagernet/sing/service"
+
+	"github.com/dlclark/regexp2/v2"
 )
 
 func RegisterURLTest(registry *outbound.Registry) {
@@ -38,6 +43,17 @@ type URLTest struct {
 	tags         []string
 	groupOptions URLTestGroupOptions
 	group        *URLTestGroup
+
+	providerAccess   sync.Mutex
+	provider         adapter.ProviderManager
+	providers        map[string]adapter.Provider
+	outboundsCache   map[string][]adapter.Outbound
+	providerTags     []string
+	exclude          *regexp2.Regexp
+	include          *regexp2.Regexp
+	useAllProviders  bool
+	providerCallback *list.Element[adapter.ProviderUpdateCallback]
+	closed           bool
 }
 
 func NewURLTest(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.URLTestOutboundOptions) (adapter.Outbound, error) {
@@ -63,6 +79,14 @@ func NewURLTest(ctx context.Context, router adapter.Router, logger log.ContextLo
 		logger:       logger,
 		tags:         tags,
 		groupOptions: groupOptions,
+
+		provider:        service.FromContext[adapter.ProviderManager](ctx),
+		providers:       make(map[string]adapter.Provider),
+		outboundsCache:  make(map[string][]adapter.Outbound),
+		providerTags:    options.Providers,
+		exclude:         options.Exclude.Build(),
+		include:         options.Include.Build(),
+		useAllProviders: options.UseAllProviders,
 	}
 	return outbound, nil
 }
@@ -70,28 +94,23 @@ func NewURLTest(ctx context.Context, router adapter.Router, logger log.ContextLo
 func (s *URLTest) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	switch stage {
 	case adapter.StartStateStart:
-		outbounds := make([]adapter.Outbound, 0, len(s.tags))
-		for i, tag := range s.tags {
-			detour, loaded := s.outbound.Outbound(tag)
-			if !loaded {
-				return E.New("outbound ", i, " not found: ", tag)
-			}
-			outbounds = append(outbounds, detour)
+		if scope != nil {
+			scope.Add(s.close)
 		}
-		group, err := NewURLTestGroup(s.ctx, s.outbound, s.logger, outbounds, s.groupOptions)
-		if err != nil {
-			return err
-		}
-		s.group = group
+		return s.start()
+	case adapter.StartStatePostStart:
+		s.group.prepareInitialCheck()
 	case adapter.StartStateStarted:
 		s.group.PostStart()
-		scope.Add(s.group.Close)
 	}
 	return nil
 }
 
 func (s *URLTest) All() []string {
-	return s.tags
+	if s.group == nil {
+		return slices.Clone(s.tags)
+	}
+	return common.Map(s.group.loadMembers(), adapter.Outbound.Tag)
 }
 
 func (s *URLTest) Member(tag string) (adapter.Outbound, bool) {
@@ -104,6 +123,14 @@ func (s *URLTest) Member(tag string) (adapter.Outbound, bool) {
 		}
 	}
 	return nil, false
+}
+
+func (s *URLTest) SelectedTag(network string) string {
+	selected := s.Selected(network)
+	if selected == nil {
+		return ""
+	}
+	return selected.Tag()
 }
 
 func (s *URLTest) Selected(network string) adapter.Outbound {
@@ -267,14 +294,15 @@ type urlTestDialSelection struct {
 	attachers []interrupt.Attacher
 }
 
-func (s *URLTest) resolveDial(network string, external bool) urlTestDialSelection {
+func (s *URLTest) resolveDial(network string, external bool, uninterruptible bool) urlTestDialSelection {
 	var selection urlTestDialSelection
 	var resolve func(adapter.Outbound) adapter.Outbound
 	resolve = func(member adapter.Outbound) adapter.Outbound {
 		switch group := member.(type) {
 		case *URLTest:
 			group.group.Touch()
-			leaf, connections := group.selectForConnection(network, !external || group.group.interruptExternalConnections, resolve)
+			track := (!external || group.group.interruptExternalConnections) && !uninterruptible
+			leaf, connections := group.selectForConnection(network, track, resolve)
 			if leaf != nil && selection.owner == nil {
 				selection.owner = group
 			}
@@ -286,18 +314,18 @@ func (s *URLTest) resolveDial(network string, external bool) urlTestDialSelectio
 			group.touch()
 			leaf := resolve(group.Selected(network))
 			if leaf != nil {
-				selection.attachers = append(selection.attachers, group.interruptGroup.Attacher(external))
+				selection.attachers = append(selection.attachers, group.interruptGroup.AttacherFor(external, uninterruptible))
 			}
 			return leaf
 		case adapter.OutboundGroupWithConnectionSelection:
 			leaf, attach := group.SelectForConnection(network, resolve)
-			if leaf != nil {
+			if leaf != nil && !uninterruptible {
 				selection.attachers = append(selection.attachers, attach)
 			}
 			return leaf
 		case adapter.OutboundGroup:
 			leaf := resolve(group.Selected(network))
-			if leaf != nil {
+			if leaf != nil && !uninterruptible {
 				selection.attachers = append(selection.attachers, group.AttachConnection)
 			}
 			return leaf
@@ -342,7 +370,7 @@ func (s *URLTest) DialContext(ctx context.Context, network string, destination M
 		return nil, E.Extend(N.ErrUnknownNetwork, network)
 	}
 	external := interrupt.IsExternalConnectionFromContext(ctx)
-	selection := s.resolveDial(networkName, external)
+	selection := s.resolveDial(networkName, external, interrupt.IsUninterruptibleConnectionFromContext(ctx))
 	if selection.leaf == nil {
 		return nil, E.New("missing supported outbound")
 	}
@@ -361,7 +389,7 @@ func (s *URLTest) DialContext(ctx context.Context, network string, destination M
 
 func (s *URLTest) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
 	external := interrupt.IsExternalConnectionFromContext(ctx)
-	selection := s.resolveDial(N.NetworkUDP, external)
+	selection := s.resolveDial(N.NetworkUDP, external, interrupt.IsUninterruptibleConnectionFromContext(ctx))
 	if selection.leaf == nil {
 		return nil, E.New("missing supported outbound")
 	}
