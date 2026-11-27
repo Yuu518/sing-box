@@ -19,6 +19,7 @@ import (
 var errRepeatedConnectionFailure = E.New("repeated connection failures")
 
 type connectionFailureState struct {
+	outbound     adapter.Outbound
 	first        time.Time
 	destinations map[string]struct{}
 }
@@ -75,7 +76,7 @@ type urlTestFailover struct {
 	probeSlots            chan struct{}
 	fallbackStates        map[string]*fallbackProbeState
 	connectionFailures    map[string]*connectionFailureState
-	lastVerifyProbe       map[string]time.Time
+	lastVerifyProbe       map[string]verifyProbeRecord
 	lastFailureCheck      atomic.Int64
 	urlTestFunc           urltest.TestFunc
 }
@@ -88,7 +89,7 @@ func (g *URLTestGroup) initFailover(fallback bool, maxDelay time.Duration) {
 	g.probeSlots = make(chan struct{}, defaultProbeConcurrency)
 	g.fallbackStates = make(map[string]*fallbackProbeState)
 	g.connectionFailures = make(map[string]*connectionFailureState)
-	g.lastVerifyProbe = make(map[string]time.Time)
+	g.lastVerifyProbe = make(map[string]verifyProbeRecord)
 	g.urlTestFunc = urltest.URLTest
 }
 
@@ -190,22 +191,13 @@ func visitURLTestGroups(manager adapter.OutboundManager, matches func(string) bo
 	}
 }
 
-// ResolveMember returns the member of group with the tag, looking it up in the
-// group first since members may not be registered in the manager.
-func ResolveMember(manager adapter.OutboundManager, group adapter.OutboundGroup, tag string) (adapter.Outbound, bool) {
-	if member, loaded := group.Member(tag); loaded {
-		return member, true
-	}
-	if manager == nil {
-		return nil, false
-	}
-	return manager.Outbound(tag)
-}
-
 // outboundExists reports whether an outbound with the tag is registered in the
-// manager or is a member of a registered group.
-func outboundExists(manager adapter.OutboundManager, tag string) bool {
+// manager, belongs to a provider or is a member of a registered group.
+func outboundExists(ctx context.Context, manager adapter.OutboundManager, tag string) bool {
 	if _, loaded := manager.Outbound(tag); loaded {
+		return true
+	}
+	if _, loaded := adapter.ProviderOutbound(ctx, tag); loaded {
 		return true
 	}
 	for _, outbound := range manager.Outbounds() {
@@ -218,12 +210,12 @@ func outboundExists(manager adapter.OutboundManager, tag string) bool {
 	return false
 }
 
-func groupContains(outboundManager adapter.OutboundManager, outboundGroup adapter.OutboundGroup, tag string, visited map[string]bool) bool {
+func groupContains(outboundGroup adapter.OutboundGroup, tag string, visited map[string]bool) bool {
 	for _, memberTag := range outboundGroup.All() {
 		if memberTag == tag {
 			return true
 		}
-		member, loaded := ResolveMember(outboundManager, outboundGroup, memberTag)
+		member, loaded := outboundGroup.Member(memberTag)
 		if !loaded {
 			continue
 		}
@@ -235,7 +227,7 @@ func groupContains(outboundManager adapter.OutboundManager, outboundGroup adapte
 			continue
 		}
 		visited[memberTag] = true
-		if groupContains(outboundManager, memberGroup, tag, visited) {
+		if groupContains(memberGroup, tag, visited) {
 			return true
 		}
 	}
@@ -267,15 +259,15 @@ func (g *URLTestGroup) reportFailure(failedTag string) {
 }
 
 func (g *URLTestGroup) recordConnectionFailure(leaf adapter.Outbound, destination M.Socksaddr) {
-	if g.closed.Load() || g.failoverThreshold <= 0 {
+	if g.closed.Load() || g.failoverThreshold <= 0 || g.history.IsStale(leaf) {
 		return
 	}
 	tag := leaf.Tag()
 	now := time.Now()
 	g.probeAccess.Lock()
 	state := g.connectionFailures[tag]
-	if state == nil || now.Sub(state.first) > g.failoverWindow {
-		state = &connectionFailureState{first: now, destinations: make(map[string]struct{})}
+	if state == nil || state.outbound != leaf || now.Sub(state.first) > g.failoverWindow {
+		state = &connectionFailureState{outbound: leaf, first: now, destinations: make(map[string]struct{})}
 		g.connectionFailures[tag] = state
 	}
 	state.destinations[destination.String()] = struct{}{}
@@ -292,9 +284,12 @@ func (g *URLTestGroup) recordConnectionFailure(leaf adapter.Outbound, destinatio
 	g.history.NotifyUpdated()
 }
 
-func (g *URLTestGroup) resetConnectionFailures(tag string) {
+func (g *URLTestGroup) resetConnectionFailures(outbound adapter.Outbound) {
+	tag := outbound.Tag()
 	g.probeAccess.Lock()
-	delete(g.connectionFailures, tag)
+	if state := g.connectionFailures[tag]; state != nil && state.outbound == outbound {
+		delete(g.connectionFailures, tag)
+	}
 	g.probeAccess.Unlock()
 }
 
@@ -303,24 +298,24 @@ func (g *URLTestGroup) pruneRemovedOutbounds() {
 		return
 	}
 	removed := func(tag string) bool {
-		return !outboundExists(g.outbound, tag)
+		return !outboundExists(g.ctx, g.outbound, tag)
 	}
 	g.history.DeleteUnavailableURLTestHistory(removed)
 	now := time.Now()
 	g.probeAccess.Lock()
 	defer g.probeAccess.Unlock()
-	for tag := range g.fallbackStates {
-		if removed(tag) {
+	for tag, state := range g.fallbackStates {
+		if removed(tag) || g.history.IsStale(state.outbound) {
 			delete(g.fallbackStates, tag)
 		}
 	}
 	for tag, state := range g.connectionFailures {
-		if now.Sub(state.first) > g.failoverWindow || removed(tag) {
+		if now.Sub(state.first) > g.failoverWindow || removed(tag) || g.history.IsStale(state.outbound) {
 			delete(g.connectionFailures, tag)
 		}
 	}
 	for tag, last := range g.lastVerifyProbe {
-		if now.Sub(last) >= g.verifyProbeCooldown || removed(tag) {
+		if now.Sub(last.time) >= g.verifyProbeCooldown || removed(tag) || g.history.IsStale(last.outbound) {
 			delete(g.lastVerifyProbe, tag)
 		}
 	}

@@ -52,6 +52,10 @@ func (g *stubGenericGroup) Selected(network string) adapter.Outbound {
 	return g.selected
 }
 
+func (g *stubGenericGroup) SelectedTag(network string) string {
+	return g.selected.Tag()
+}
+
 func (g *stubGenericGroup) AttachConnection(closer io.Closer) func() {
 	g.attached.Add(1)
 	remove := g.interruptGroup.Add(closer, true)
@@ -153,9 +157,10 @@ func TestURLTestPrunesStateOfRemovedOutbounds(t *testing.T) {
 	u := newStartedURLTest(t, ctx, "group", option.URLTestOutboundOptions{Outbounds: []string{"a"}})
 	history.DeleteURLTestHistory("a")
 	history.DeleteURLTestHistory("gone")
-	u.group.recordProbeFailure("a")
-	u.group.recordProbeFailure("gone")
-	u.group.recordConnectionFailure(newStubOutbound("gone"), M.ParseSocksaddr("example.org:443"))
+	gone := newStubOutbound("gone")
+	u.group.recordProbeFailure(a)
+	u.group.recordProbeFailure(gone)
+	u.group.recordConnectionFailure(gone, M.ParseSocksaddr("example.org:443"))
 	u.group.pruneRemovedOutbounds()
 	results := history.LoadURLTestResults([]string{"a", "gone"})
 	require.True(t, results[0].Known)
@@ -303,7 +308,7 @@ func TestURLTestVerifyProbeCooldown(t *testing.T) {
 	require.EqualValues(t, 1, probes.Load())
 
 	u.group.probeAccess.Lock()
-	u.group.lastVerifyProbe["a"] = time.Now().Add(-u.group.verifyProbeCooldown)
+	u.group.lastVerifyProbe["a"] = verifyProbeRecord{outbound: a, time: time.Now().Add(-u.group.verifyProbeCooldown)}
 	u.group.probeAccess.Unlock()
 	u.CheckOutbound(a, N.NetworkTCP, destination)
 	waitProbesIdle(t, u)
@@ -387,7 +392,7 @@ func TestFallbackProbeLoopWaitsForBackoff(t *testing.T) {
 	u.PerformUpdateCheck()
 
 	u.group.probeAccess.Lock()
-	u.group.fallbackProbeStateLocked("a").nextProbe = time.Now().Add(3 * time.Hour)
+	u.group.fallbackProbeStateLocked(a).nextProbe = time.Now().Add(3 * time.Hour)
 	u.group.probeAccess.Unlock()
 	wait := u.group.probeFallbackTargets(u.group.fallbackRecoveryTargets())
 	require.Greater(t, wait, 2*time.Hour)

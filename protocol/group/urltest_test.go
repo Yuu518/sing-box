@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -672,21 +673,21 @@ func TestFallbackPersistentFailureAndFlapBackoff(t *testing.T) {
 	u.group.fallbackFlapMaxBackoff = 80 * time.Millisecond
 
 	for range 5 {
-		u.group.recordProbeFailure("a")
+		u.group.recordProbeFailure(a)
 		u.group.probeAccess.Lock()
 		next := u.group.fallbackStates["a"].nextProbe
 		u.group.probeAccess.Unlock()
 		require.LessOrEqual(t, time.Until(next), 15*time.Millisecond)
 	}
 
-	u.group.recordProbeFailure("a")
+	u.group.recordProbeFailure(a)
 	u.group.probeAccess.Lock()
 	afterBurst := time.Until(u.group.fallbackStates["a"].nextProbe)
 	u.group.probeAccess.Unlock()
 	require.Greater(t, afterBurst, 10*time.Millisecond)
 
 	for range 6 {
-		u.group.recordProbeFailure("a")
+		u.group.recordProbeFailure(a)
 	}
 	u.group.probeAccess.Lock()
 	capped := time.Until(u.group.fallbackStates["a"].nextProbe)
@@ -694,7 +695,7 @@ func TestFallbackPersistentFailureAndFlapBackoff(t *testing.T) {
 	require.LessOrEqual(t, capped, 170*time.Millisecond)
 	require.Greater(t, capped, 80*time.Millisecond)
 
-	u.group.recordProbeRecovery("a")
+	u.group.recordProbeRecovery(a)
 	u.group.recordFlapFailure("a")
 	u.group.probeAccess.Lock()
 	flap1 := u.group.fallbackStates["a"].flapBackoff
@@ -941,17 +942,16 @@ func TestURLTestKeepsStateOfMembersOutsideManager(t *testing.T) {
 	manager.Add(u)
 	// A member that is not registered in the manager, as one of a provider.
 	member := newStubOutbound("member")
-	u.group.membersAccess.Lock()
-	u.group.outbounds = append(u.group.outbounds, member)
-	u.group.membersAccess.Unlock()
-	resolved, loaded := ResolveMember(manager, u, "member")
+	tags, outbounds := u.group.loadMemberTags()
+	u.group.storeOutbounds(append(slices.Clone(tags), "member"), append(slices.Clone(outbounds), member))
+	resolved, loaded := u.Member("member")
 	require.True(t, loaded)
 	require.Same(t, member, resolved)
 
 	history.DeleteURLTestHistory("member")
 	history.DeleteURLTestHistory("gone")
-	u.group.recordProbeFailure("member")
-	u.group.recordProbeFailure("gone")
+	u.group.recordProbeFailure(member)
+	u.group.recordProbeFailure(newStubOutbound("gone"))
 	u.group.pruneRemovedOutbounds()
 	results := history.LoadURLTestResults([]string{"member", "gone"})
 	require.True(t, results[0].Known)

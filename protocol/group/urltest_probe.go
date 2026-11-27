@@ -25,10 +25,17 @@ const (
 )
 
 type activeProbe struct {
+	outbound      adapter.Outbound
 	verifyFailure bool
 }
 
+type verifyProbeRecord struct {
+	outbound adapter.Outbound
+	time     time.Time
+}
+
 type fallbackProbeState struct {
+	outbound            adapter.Outbound
 	consecutiveFailures int
 	lastRecovered       time.Time
 	flapBackoff         time.Duration
@@ -54,11 +61,20 @@ func (g *URLTestGroup) stopFallbackProbeLocked() {
 	}
 }
 
-func (g *URLTestGroup) fallbackProbeStateLocked(tag string) *fallbackProbeState {
+func (g *URLTestGroup) fallbackProbeStateLocked(outbound adapter.Outbound) *fallbackProbeState {
+	tag := outbound.Tag()
 	state, loaded := g.fallbackStates[tag]
-	if !loaded {
-		state = &fallbackProbeState{}
+	if !loaded || state.outbound != outbound {
+		state = &fallbackProbeState{outbound: outbound}
 		g.fallbackStates[tag] = state
+	}
+	return state
+}
+
+func (g *URLTestGroup) loadFallbackProbeStateLocked(outbound adapter.Outbound) *fallbackProbeState {
+	state := g.fallbackStates[outbound.Tag()]
+	if state == nil || state.outbound != outbound {
+		return nil
 	}
 	return state
 }
@@ -68,7 +84,7 @@ func (g *URLTestGroup) recordFlapFailure(tag string) {
 	g.probeAccess.Lock()
 	defer g.probeAccess.Unlock()
 	state, loaded := g.fallbackStates[tag]
-	if !loaded || state.lastRecovered.IsZero() {
+	if !loaded || state.lastRecovered.IsZero() || g.history.IsStale(state.outbound) {
 		return
 	}
 	if now.Sub(state.lastRecovered) <= g.fallbackFlapWindow {
@@ -89,11 +105,11 @@ func (g *URLTestGroup) recordFlapFailure(tag string) {
 	}
 }
 
-func (g *URLTestGroup) recordProbeFailure(tag string) {
+func (g *URLTestGroup) recordProbeFailure(outbound adapter.Outbound) {
 	now := time.Now()
 	g.probeAccess.Lock()
 	defer g.probeAccess.Unlock()
-	state := g.fallbackProbeStateLocked(tag)
+	state := g.fallbackProbeStateLocked(outbound)
 	state.consecutiveFailures++
 	backoff := g.fallbackProbeInterval
 	if state.consecutiveFailures > g.fallbackFailureBurstLimit {
@@ -112,11 +128,11 @@ func (g *URLTestGroup) recordProbeFailure(tag string) {
 	state.nextProbe = now.Add(backoff)
 }
 
-func (g *URLTestGroup) recordProbeRecovery(tag string) {
+func (g *URLTestGroup) recordProbeRecovery(outbound adapter.Outbound) {
 	now := time.Now()
 	g.probeAccess.Lock()
 	defer g.probeAccess.Unlock()
-	state := g.fallbackProbeStateLocked(tag)
+	state := g.fallbackProbeStateLocked(outbound)
 	state.consecutiveFailures = 0
 	state.nextProbe = time.Time{}
 	state.lastRecovered = now
@@ -292,23 +308,19 @@ func (g *URLTestGroup) probeUnavailable(detour adapter.Outbound, parent *URLTest
 	}
 	visited[tag] = true
 	if group, ok := detour.(adapter.OutboundGroup); ok {
-		if g.outbound == nil {
-			return
-		}
 		owner := g
 		if nested, ok := group.(*URLTest); ok {
 			owner = nested.group
 		}
-		for _, memberTag := range group.All() {
-			if member, loaded := ResolveMember(g.outbound, group, memberTag); loaded {
-				owner.probeUnavailable(member, parent, visited, wait)
-			}
+		_, members := Members(group)
+		for _, member := range members {
+			owner.probeUnavailable(member, parent, visited, wait)
 		}
 		return
 	}
 	if g.history.LoadLinkHistory(tag, g.link) == nil {
 		g.startProbe(detour, true, parent)
-		if next := g.nextRecoveryProbeDelay(tag, parent.fallbackProbeInterval); *wait <= 0 || next < *wait {
+		if next := g.nextRecoveryProbeDelay(detour, parent.fallbackProbeInterval); *wait <= 0 || next < *wait {
 			*wait = next
 		}
 	}
@@ -316,13 +328,13 @@ func (g *URLTestGroup) probeUnavailable(detour adapter.Outbound, parent *URLTest
 
 // nextRecoveryProbeDelay returns how long until tag can be probed for recovery again:
 // interval while a probe is running or none is held back, else the rest of its backoff.
-func (g *URLTestGroup) nextRecoveryProbeDelay(tag string, interval time.Duration) time.Duration {
+func (g *URLTestGroup) nextRecoveryProbeDelay(outbound adapter.Outbound, interval time.Duration) time.Duration {
 	g.probeAccess.Lock()
 	defer g.probeAccess.Unlock()
-	if _, probing := g.probing[tag]; probing {
+	if probe := g.probing[outbound.Tag()]; probe != nil && probe.outbound == outbound {
 		return interval
 	}
-	if state := g.fallbackStates[tag]; state != nil {
+	if state := g.loadFallbackProbeStateLocked(outbound); state != nil {
 		if remaining := time.Until(state.nextProbe); remaining > 0 {
 			return remaining
 		}
@@ -344,39 +356,43 @@ func (g *URLTestGroup) similarDelay(previous, current uint16) bool {
 }
 
 func (g *URLTestGroup) startProbe(leaf adapter.Outbound, recovery bool, parent *URLTestGroup) {
-	if g.closed.Load() || g.ctx.Err() != nil {
+	if g.closed.Load() || g.ctx.Err() != nil || g.history.IsStale(leaf) {
 		return
 	}
 	tag := leaf.Tag()
 	g.probeAccess.Lock()
 	defer g.probeAccess.Unlock()
-	if probe, probing := g.probing[tag]; probing {
+	if probe := g.probing[tag]; probe != nil && probe.outbound == leaf {
 		if !recovery {
 			probe.verifyFailure = true
 		}
 		return
 	}
 	if recovery {
-		if state := g.fallbackStates[tag]; state != nil && time.Now().Before(state.nextProbe) {
+		if state := g.loadFallbackProbeStateLocked(leaf); state != nil && time.Now().Before(state.nextProbe) {
 			return
 		}
-	} else if last, loaded := g.lastVerifyProbe[tag]; loaded && time.Since(last) < g.verifyProbeCooldown {
+	} else if last, loaded := g.lastVerifyProbe[tag]; loaded && last.outbound == leaf && time.Since(last.time) < g.verifyProbeCooldown {
 		// A failure was just verified: repeated failures to unreachable
 		// destinations should not keep probing a working outbound.
 		return
 	}
-	g.probing[tag] = &activeProbe{verifyFailure: !recovery}
-	go g.probeLeaf(leaf, recovery, parent)
+	probe := &activeProbe{outbound: leaf, verifyFailure: !recovery}
+	g.probing[tag] = probe
+	go g.probeLeaf(probe, recovery, parent)
 }
 
-func (g *URLTestGroup) probeLeaf(detour adapter.Outbound, recovery bool, parent *URLTestGroup) {
+func (g *URLTestGroup) probeLeaf(probe *activeProbe, recovery bool, parent *URLTestGroup) {
+	detour := probe.outbound
 	tag := detour.Tag()
 	defer func() {
 		g.probeAccess.Lock()
-		if probe := g.probing[tag]; probe != nil && probe.verifyFailure {
-			g.lastVerifyProbe[tag] = time.Now()
+		if g.probing[tag] == probe {
+			if probe.verifyFailure {
+				g.lastVerifyProbe[tag] = verifyProbeRecord{outbound: detour, time: time.Now()}
+			}
+			delete(g.probing, tag)
 		}
-		delete(g.probing, tag)
 		g.probeAccess.Unlock()
 	}()
 	select {
@@ -412,9 +428,9 @@ func (g *URLTestGroup) probeLeaf(detour adapter.Outbound, recovery bool, parent 
 	if testResult.Err != nil {
 		g.logger.Debug("outbound ", tag, " unavailable: ", testResult.Err)
 		if recovery {
-			g.recordProbeFailure(tag)
+			g.recordProbeFailure(detour)
 			g.probeAccess.Lock()
-			verifyFailure := g.probing[tag].verifyFailure
+			verifyFailure := probe.verifyFailure
 			g.probeAccess.Unlock()
 			if previous == nil && !verifyFailure {
 				return
@@ -422,9 +438,9 @@ func (g *URLTestGroup) probeLeaf(detour adapter.Outbound, recovery bool, parent 
 		}
 	} else {
 		g.logger.Debug("outbound ", tag, " available: ", testResult.Delay, "ms")
-		g.resetConnectionFailures(tag)
+		g.resetConnectionFailures(detour)
 		if recovery {
-			g.recordProbeRecovery(tag)
+			g.recordProbeRecovery(detour)
 		}
 		if previous != nil && g.similarDelay(previous.Delay, testResult.Delay) {
 			// Still available at about the same delay: no other group needs to

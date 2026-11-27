@@ -26,6 +26,7 @@ type URLTestGroup struct {
 	pauseCallback                *list.Element[pause.Callback]
 	logger                       log.Logger
 	membersAccess                sync.RWMutex
+	tags                         []string
 	outbounds                    []adapter.Outbound
 	link                         string
 	interval                     time.Duration
@@ -45,6 +46,12 @@ type URLTestGroup struct {
 	started                      atomic.Bool
 	closed                       atomic.Bool
 	lastActive                   common.TypedValue[time.Time]
+	expectInitialCheck           atomic.Bool
+	initialCheckOnce             sync.Once
+	initialCheckDone             chan struct{}
+	// self is the URLTest outbound that owns the group, excluded when waiting for
+	// the initial checks of detour groups.
+	self adapter.Outbound
 	urlTestFailover
 }
 
@@ -59,7 +66,7 @@ type URLTestGroupOptions struct {
 	MaxDelay                     time.Duration
 }
 
-func NewURLTestGroup(ctx context.Context, outboundManager adapter.OutboundManager, logger log.Logger, outbounds []adapter.Outbound, options URLTestGroupOptions) (*URLTestGroup, error) {
+func NewURLTestGroup(ctx context.Context, outboundManager adapter.OutboundManager, logger log.Logger, tags []string, outbounds []adapter.Outbound, options URLTestGroupOptions) (*URLTestGroup, error) {
 	interval := options.Interval
 	if interval == 0 {
 		interval = C.DefaultURLTestInterval
@@ -86,6 +93,7 @@ func NewURLTestGroup(ctx context.Context, outboundManager adapter.OutboundManage
 		ctx:                          ctx,
 		outbound:                     outboundManager,
 		logger:                       logger,
+		tags:                         tags,
 		outbounds:                    outbounds,
 		link:                         options.Link,
 		interval:                     interval,
@@ -93,6 +101,7 @@ func NewURLTestGroup(ctx context.Context, outboundManager adapter.OutboundManage
 		idleTimeout:                  idleTimeout,
 		history:                      history,
 		close:                        make(chan struct{}),
+		initialCheckDone:             make(chan struct{}),
 		pause:                        service.FromContext[pause.Manager](ctx),
 		connectionGroups:             make(map[urlTestConnectionKey]*interrupt.Group),
 		interruptExternalConnections: options.InterruptExternalConnections,
@@ -104,6 +113,7 @@ func NewURLTestGroup(ctx context.Context, outboundManager adapter.OutboundManage
 func (g *URLTestGroup) PostStart() {
 	g.access.Lock()
 	defer g.access.Unlock()
+	g.expectInitialCheck.Store(true)
 	g.started.Store(true)
 	g.lastActive.Store(time.Now())
 	go g.CheckOutbounds(g.ctx, false)
@@ -149,6 +159,7 @@ func (g *URLTestGroup) Close() error {
 	g.stopTickerLocked()
 	g.stopFallbackProbeLocked()
 	close(g.close)
+	g.markInitialCheckDone()
 	return nil
 }
 
@@ -197,6 +208,13 @@ func (g *URLTestGroup) URLTest(ctx context.Context) (map[string]uint16, error) {
 }
 
 func (g *URLTestGroup) urlTest(ctx context.Context, force bool) (map[string]uint16, error) {
+	return g.runURLTest(ctx, force, false)
+}
+
+// runURLTest starts a test run, or waits for the running one. With fresh, it never
+// returns the results of a run that was already running, which may have tested
+// members that were replaced since.
+func (g *URLTestGroup) runURLTest(ctx context.Context, force bool, fresh bool) (map[string]uint16, error) {
 	for {
 		g.access.Lock()
 		running := g.runningTest.Load()
@@ -209,13 +227,15 @@ func (g *URLTestGroup) urlTest(ctx context.Context, force bool) (map[string]uint
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
-		if running.force || !force {
+		if !fresh && (running.force || !force) {
 			return maps.Clone(running.result), nil
 		}
 		// A run that was not forced skipped outbounds tested within the
 		// interval, so it cannot answer a forced test: run one after it.
 	}
+	defer g.markInitialCheckDone()
 	b := newURLTestBatch(ctx, g.outbound, g.history, g.logger, g.urlTestFunc)
+	b.self = g.self
 	b.onLeafResult = g.handleBatchResult
 	b.done = make(chan struct{})
 	b.force = force
