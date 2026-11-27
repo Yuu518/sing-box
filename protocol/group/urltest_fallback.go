@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/common/interrupt"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing/common"
 	N "github.com/sagernet/sing/common/network"
@@ -133,6 +134,7 @@ func (g *URLTestGroup) fallbackRecoveryTargets() []adapter.Outbound {
 		seen[tag] = struct{}{}
 		targets = append(targets, detour)
 	}
+	outbounds := g.loadOutbounds()
 	for _, network := range []string{N.NetworkTCP, N.NetworkUDP} {
 		var selectedOutbound adapter.Outbound
 		if network == N.NetworkUDP {
@@ -144,12 +146,12 @@ func (g *URLTestGroup) fallbackRecoveryTargets() []adapter.Outbound {
 			supported  []adapter.Outbound
 			anyHistory bool
 		)
-		for _, detour := range g.outbounds {
+		for _, detour := range outbounds {
 			if !common.Contains(detour.Network(), network) {
 				continue
 			}
 			supported = append(supported, detour)
-			if g.history.LoadURLTestHistory(RealTag(detour, network)) != nil {
+			if g.history.LoadURLTestHistoryForOutbound(RealOutbound(detour, network)) != nil {
 				anyHistory = true
 			}
 		}
@@ -165,16 +167,16 @@ func (g *URLTestGroup) fallbackRecoveryTargets() []adapter.Outbound {
 		if selectedOutbound == nil {
 			continue
 		}
-		selectedIdx := slices.Index(g.outbounds, selectedOutbound)
+		selectedIdx := slices.Index(outbounds, selectedOutbound)
 		if selectedIdx <= 0 {
 			continue
 		}
 		for i := range selectedIdx {
-			detour := g.outbounds[i]
+			detour := outbounds[i]
 			if !common.Contains(detour.Network(), network) {
 				continue
 			}
-			if g.history.LoadURLTestHistory(RealTag(detour, network)) == nil {
+			if g.history.LoadURLTestHistoryForOutbound(RealOutbound(detour, network)) == nil {
 				appendTarget(detour)
 			}
 		}
@@ -278,19 +280,13 @@ func (g *URLTestGroup) collectUnavailableLeaves(detour adapter.Outbound, visited
 		*nestedGroups = append(*nestedGroups, urlTestGroup)
 	}
 	if outboundGroup, isGroup := detour.(adapter.OutboundGroup); isGroup {
-		if g.outbound == nil {
-			return
-		}
-		for _, memberTag := range outboundGroup.All() {
-			member, loaded := g.outbound.Outbound(memberTag)
-			if !loaded {
-				continue
-			}
+		_, members := Members(outboundGroup)
+		for _, member := range members {
 			g.collectUnavailableLeaves(member, visited, nestedGroups, leaves)
 		}
 		return
 	}
-	if g.history.LoadURLTestHistory(tag) != nil {
+	if g.history.LoadURLTestHistoryForOutbound(detour) != nil {
 		return
 	}
 	*leaves = append(*leaves, detour)
@@ -308,18 +304,22 @@ func (g *URLTestGroup) probeFallbackLeaf(detour adapter.Outbound, nestedGroups [
 	}
 	probeCtx, cancel := context.WithTimeout(g.ctx, g.fallbackProbeTimeout)
 	defer cancel()
-	testChan := make(chan urlTestResult, 1)
-	go func() {
-		delay, testErr := g.urlTestFunc(probeCtx, g.link, detour)
-		testChan <- urlTestResult{delay, testErr}
-	}()
 	var testResult urlTestResult
-	select {
-	case testResult = <-testChan:
-	case <-probeCtx.Done():
-		testResult.err = probeCtx.Err()
-	case <-g.close:
-		return
+	if g.urlTestFunc != nil {
+		testChan := make(chan urlTestResult, 1)
+		go func() {
+			delay, testErr := g.urlTestFunc(interrupt.ContextWithIsURLTestConnection(probeCtx), g.link, detour)
+			testChan <- urlTestResult{delay, testErr}
+		}()
+		select {
+		case testResult = <-testChan:
+		case <-probeCtx.Done():
+			testResult.err = probeCtx.Err()
+		case <-g.close:
+			return
+		}
+	} else {
+		testResult.delay, testResult.err = g.history.URLTest(probeCtx, g.link, detour)
 	}
 	if g.closed.Load() || g.ctx.Err() != nil {
 		return
@@ -331,7 +331,7 @@ func (g *URLTestGroup) probeFallbackLeaf(detour adapter.Outbound, nestedGroups [
 	}
 	g.logger.Debug("outbound ", tag, " available: ", testResult.delay, "ms")
 	g.recordProbeRecovery(tag)
-	g.history.StoreURLTestHistory(tag, &adapter.URLTestHistory{
+	g.history.StoreURLTestHistoryForOutbound(detour, &adapter.URLTestHistory{
 		Time:  time.Now(),
 		Delay: testResult.delay,
 	})
