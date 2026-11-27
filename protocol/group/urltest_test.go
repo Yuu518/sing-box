@@ -961,12 +961,11 @@ func TestURLTestKeepsStateOfMembersOutsideManager(t *testing.T) {
 	manager.Add(u)
 	// A member that is not registered in the manager, as one of a provider.
 	member := newStubOutbound("member")
-	u.group.membersAccess.Lock()
-	u.group.outbounds = append(u.group.outbounds, member)
-	u.group.membersAccess.Unlock()
-	resolved, loaded := ResolveMember(manager, u, "member")
+	u.group.ReplaceMembers([]adapter.Outbound{a, member})
+	resolved, loaded := u.Member("member")
 	require.True(t, loaded)
 	require.Same(t, member, resolved)
+	require.Equal(t, []string{"a", "member"}, u.All())
 
 	storeDelay(history, a, 10)
 	storeDelay(history, member, 100)

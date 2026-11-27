@@ -62,5 +62,5 @@ func TestGroupNewConnRefusedAfterClose(t *testing.T) {
 	conn, peer := net.Pipe()
 	defer conn.Close()
 	defer peer.Close()
-	require.Nil(t, group.NewConn(conn, true))
+	require.Nil(t, group.NewConn(conn, true, false))
 }
