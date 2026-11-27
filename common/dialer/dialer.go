@@ -50,10 +50,18 @@ func NewWithOptions(options Options) (N.Dialer, error) {
 			return nil, E.New("missing outbound manager")
 		}
 		if dialOptions.Detour.Tag != "" {
-			dialer, err = NewDetour(outboundManager, dialOptions.Detour, options.DisableEmptyDirectCheck)
+			detourDialer := &DetourDialer{
+				outboundManager:         outboundManager,
+				disableEmptyDirectCheck: options.DisableEmptyDirectCheck,
+			}
+			if !dialOptions.DetourLocalOnly && len(dialOptions.Detour.Parameters) == 0 {
+				detourDialer.scope = adapter.OutboundScopeFromContext(options.Context)
+			}
+			err = outboundManager.BindReference(dialOptions.Detour, &detourDialer.detour)
 			if err != nil {
 				return nil, err
 			}
+			dialer = detourDialer
 		} else {
 			dialer = NewDefaultOutboundDetour(outboundManager)
 		}

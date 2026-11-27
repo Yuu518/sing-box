@@ -111,18 +111,6 @@ func (g *URLTestGroup) closeContext() (context.Context, context.CancelFunc) {
 	return ctx, cancel
 }
 
-// ResolveMember returns the member of group with the tag, looking it up in the
-// group first since members may not be registered in the manager.
-func ResolveMember(manager adapter.OutboundManager, group adapter.OutboundGroup, tag string) (adapter.Outbound, bool) {
-	if member, loaded := group.Member(tag); loaded {
-		return member, true
-	}
-	if manager == nil {
-		return nil, false
-	}
-	return manager.Outbound(tag)
-}
-
 func (g *URLTestGroup) recordConnectionFailure(leaf adapter.Outbound, destination M.Socksaddr) {
 	if g.closed.Load() || g.failoverThreshold <= 0 {
 		return
@@ -165,10 +153,37 @@ func (g *URLTestGroup) recordProbeSuccess(leaf adapter.Outbound) {
 	g.probeAccess.Unlock()
 }
 
+func (g *URLTestGroup) reachableOutbounds() map[adapter.Outbound]struct{} {
+	reachable := make(map[adapter.Outbound]struct{})
+	var visit func(detour adapter.Outbound)
+	visit = func(detour adapter.Outbound) {
+		if _, loaded := reachable[detour]; loaded {
+			return
+		}
+		reachable[detour] = struct{}{}
+		if group, isGroup := detour.(adapter.OutboundGroup); isGroup {
+			_, members := Members(group)
+			for _, member := range members {
+				visit(member)
+			}
+		}
+	}
+	for _, member := range g.loadMembers() {
+		visit(member)
+	}
+	return reachable
+}
+
 func (g *URLTestGroup) pruneFailoverStates() {
+	reachable := g.reachableOutbounds()
 	now := time.Now()
 	g.probeAccess.Lock()
 	defer g.probeAccess.Unlock()
+	for leaf := range g.fallbackStates {
+		if _, loaded := reachable[leaf]; !loaded {
+			delete(g.fallbackStates, leaf)
+		}
+	}
 	for leaf, state := range g.connectionFailures {
 		if now.Sub(state.first) > g.failoverWindow {
 			delete(g.connectionFailures, leaf)
