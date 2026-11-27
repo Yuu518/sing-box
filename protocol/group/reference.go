@@ -9,9 +9,6 @@ import (
 )
 
 func bindMembers(ctx context.Context, references []option.OutboundReference) ([]string, error) {
-	if len(references) == 0 {
-		return nil, E.New("missing tags")
-	}
 	tags := make([]string, len(references))
 	seen := make(map[string]bool, len(references))
 	for i, reference := range references {

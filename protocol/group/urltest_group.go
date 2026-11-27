@@ -59,6 +59,7 @@ func NewURLTestGroup(ctx context.Context, outboundManager adapter.OutboundManage
 	tester.onResult = group.refresh
 	tester.onTested = group.finishCheck
 	tester.onTick = group.probeRecoveryTargets
+	tester.onMembersChanged = func() { group.performUpdateCheck() }
 	return group, nil
 }
 
