@@ -69,6 +69,8 @@ type InboundContext struct {
 	SniffContext  any
 	SnifferNames  []string
 	SniffError    error
+	// SniffDestination is the destination the QUIC sniff result was recorded for.
+	SniffDestination M.Socksaddr
 
 	// cache
 
@@ -115,6 +117,16 @@ type InboundContext struct {
 	DestinationPortMatch         bool
 	DeferredIPCIDRMatchGroups    uint8
 	IgnoreDestinationIPCIDRMatch bool
+}
+
+// DomainHost returns the domain used for rule matching: the destination FQDN
+// (from the inbound or FakeIP) takes precedence over the sniffed or
+// reverse mapped domain, so rules match the address that will be dialed.
+func (c *InboundContext) DomainHost() string {
+	if c.Destination.IsDomain() {
+		return c.Destination.Fqdn
+	}
+	return c.Domain
 }
 
 func (c *InboundContext) ResetRuleCache() {

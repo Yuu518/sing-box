@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"time"
 
@@ -53,11 +54,11 @@ func (c connectionObject) MarshalJSON() ([]byte, error) {
 	} else {
 		inbound = c.Metadata.InboundType
 	}
-	var domain string
-	if c.Metadata.Domain != "" {
-		domain = c.Metadata.Domain
+	var destinationAddr netip.Addr
+	if len(c.Metadata.DestinationAddresses) > 0 {
+		destinationAddr = c.Metadata.DestinationAddresses[0]
 	} else {
-		domain = c.Metadata.Destination.Fqdn
+		destinationAddr = c.Metadata.Destination.Addr
 	}
 	var processPath string
 	if c.Metadata.ProcessInfo != nil {
@@ -88,10 +89,10 @@ func (c connectionObject) MarshalJSON() ([]byte, error) {
 			"network":         c.Metadata.Network,
 			"type":            inbound,
 			"sourceIP":        c.Metadata.Source.Addr,
-			"destinationIP":   c.Metadata.Destination.Addr,
+			"destinationIP":   destinationAddr,
 			"sourcePort":      F.ToString(c.Metadata.Source.Port),
 			"destinationPort": F.ToString(c.Metadata.Destination.Port),
-			"host":            domain,
+			"host":            c.Metadata.DomainHost(),
 			"dnsMode":         "normal",
 			"processPath":     processPath,
 		},
