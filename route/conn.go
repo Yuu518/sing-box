@@ -136,6 +136,9 @@ func (m *ConnectionManager) NewConnection(ctx context.Context, this N.Dialer, co
 		m.logger.ErrorContext(ctx, err)
 		return
 	}
+	if len(metadata.DestinationAddresses) > 1 {
+		metadata.SetDestinationIP(M.AddrFromNet(remoteConn.RemoteAddr()))
+	}
 	err = N.ReportConnHandshakeSuccess(conn, remoteConn)
 	if err != nil {
 		err = E.Cause(err, "report handshake success")
@@ -251,6 +254,7 @@ func (m *ConnectionManager) NewPacketConnection(ctx context.Context, this N.Dial
 			destinationAddress = netip.Addr{}
 		}
 	}
+	metadata.SetDestinationIP(destinationAddress)
 	err = N.ReportPacketConnHandshakeSuccess(conn, remotePacketConn)
 	if err != nil {
 		err = E.Cause(err, "report handshake success")
