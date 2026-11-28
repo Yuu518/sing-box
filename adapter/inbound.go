@@ -75,6 +75,8 @@ type InboundContext struct {
 
 	// cache
 
+	CacheIPs []netip.Addr
+
 	// Deprecated: implement in rule action
 	InboundDetour             string
 	LastInbound               string
@@ -161,6 +163,13 @@ func (c *InboundContext) DestinationIP() netip.Addr {
 		}
 	}
 	return netip.Addr{}
+}
+
+func (c *InboundContext) MatchDestinationAddresses() []netip.Addr {
+	if len(c.CacheIPs) > 0 {
+		return c.CacheIPs
+	}
+	return c.DestinationAddresses
 }
 
 func (c *InboundContext) ResetRuleCache() {
