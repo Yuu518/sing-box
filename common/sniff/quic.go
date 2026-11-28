@@ -382,3 +382,9 @@ type qCryptoFragment struct {
 	length  uint64
 	payload []byte
 }
+
+const quicShortHeaderMinLength = 18
+
+func IsQUICShortHeader(packet []byte) bool {
+	return len(packet) >= quicShortHeaderMinLength && packet[0]&0xc0 == 0x40
+}
