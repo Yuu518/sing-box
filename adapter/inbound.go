@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/netip"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/sing-box/common/interrupt"
@@ -63,12 +64,15 @@ type InboundContext struct {
 
 	// sniffer
 
-	Protocol     string
-	Domain       string
-	Client       string
-	SniffContext any
-	SnifferNames []string
-	SniffError   error
+	Protocol         string
+	Domain           string
+	Client           string
+	SniffContext     any
+	SnifferNames     []string
+	SniffError       error
+	SniffDestination M.Socksaddr
+	SniffDomain      string
+	SniffGeneration  uint64
 
 	// cache
 
@@ -90,6 +94,7 @@ type InboundContext struct {
 
 	DestinationAddresses                []netip.Addr
 	DestinationAddressesRouteOnly       bool
+	selectedDestination                 *atomic.Pointer[netip.Addr]
 	DNSResponse                         *dns.Msg
 	NamedDNSResponses                   map[string]*dns.Msg
 	DestinationAddressMatchFromResponse bool
@@ -117,6 +122,48 @@ type InboundContext struct {
 	IgnoreDestinationIPCIDRMatch bool
 }
 
+func (c *InboundContext) DomainHost() string {
+	if c.Destination.IsDomain() {
+		return c.Destination.Fqdn
+	}
+	return c.Domain
+}
+
+func (c *InboundContext) TrackDestinationIP() {
+	c.selectedDestination = nil
+	if c.Destination.IsDomain() && len(c.DestinationAddresses) > 1 {
+		c.selectedDestination = new(atomic.Pointer[netip.Addr])
+	}
+}
+
+func (c *InboundContext) SetDestinationIP(address netip.Addr) {
+	if c.selectedDestination == nil || !address.IsValid() {
+		return
+	}
+	address = address.Unmap()
+	for i, candidate := range c.DestinationAddresses {
+		if candidate.Unmap() == address {
+			c.selectedDestination.Store(&c.DestinationAddresses[i])
+			return
+		}
+	}
+}
+
+func (c *InboundContext) DestinationIP() netip.Addr {
+	if c.Destination.IsIP() {
+		return c.Destination.Addr
+	}
+	if len(c.DestinationAddresses) == 1 {
+		return c.DestinationAddresses[0]
+	}
+	if c.selectedDestination != nil {
+		if selected := c.selectedDestination.Load(); selected != nil {
+			return *selected
+		}
+	}
+	return netip.Addr{}
+}
+
 func (c *InboundContext) ResetRuleCache() {
 	c.IPCIDRMatchSource = false
 	c.IPCIDRAcceptEmpty = false
@@ -132,11 +179,7 @@ func (c *InboundContext) ResetRuleMatchCache() {
 }
 
 func (c *InboundContext) DomainForMatch() string {
-	domain := c.Domain
-	if domain == "" {
-		domain = c.Destination.Fqdn
-	}
-	return strings.ToLower(strings.TrimSuffix(domain, "."))
+	return strings.ToLower(strings.TrimSuffix(c.DomainHost(), "."))
 }
 
 func (c *InboundContext) DNSResponseAddressesForMatch() []netip.Addr {

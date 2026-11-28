@@ -5,6 +5,8 @@ import (
 	"net/netip"
 	"testing"
 
+	M "github.com/sagernet/sing/common/metadata"
+
 	"github.com/miekg/dns"
 	"github.com/stretchr/testify/require"
 )
@@ -42,4 +44,50 @@ func TestDNSResponseAddressesUnmapsHTTPSIPv4Hints(t *testing.T) {
 	addresses := DNSResponseAddresses(response)
 	require.Equal(t, []netip.Addr{netip.MustParseAddr("1.1.1.1")}, addresses)
 	require.True(t, addresses[0].Is4())
+}
+
+func TestInboundContextDomainHost(t *testing.T) {
+	t.Parallel()
+	for _, testCase := range []struct {
+		name     string
+		metadata InboundContext
+		expected string
+	}{
+		{
+			name: "destination fqdn takes precedence over sniffed domain",
+			metadata: InboundContext{
+				Destination: M.ParseSocksaddr("origin.example:443"),
+				Domain:      "sniff.example",
+			},
+			expected: "origin.example",
+		},
+		{
+			name: "fakeip destination fqdn takes precedence over sniffed domain",
+			metadata: InboundContext{
+				Destination: M.ParseSocksaddr("fakeip.example:443"),
+				Domain:      "sniff.example",
+				FakeIP:      true,
+			},
+			expected: "fakeip.example",
+		},
+		{
+			name: "sniffed or reverse mapped domain on ip destination",
+			metadata: InboundContext{
+				Destination: M.ParseSocksaddr("1.1.1.1:443"),
+				Domain:      "sniff.example",
+			},
+			expected: "sniff.example",
+		},
+		{
+			name: "empty when only ip destination is present",
+			metadata: InboundContext{
+				Destination: M.ParseSocksaddr("1.1.1.1:443"),
+			},
+			expected: "",
+		},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			require.Equal(t, testCase.expected, testCase.metadata.DomainHost())
+		})
+	}
 }
