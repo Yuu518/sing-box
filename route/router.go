@@ -5,12 +5,15 @@ import (
 	"os"
 	"runtime"
 	"runtime/debug"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/common/expiringmap"
 	"github.com/sagernet/sing-box/common/process"
+	"github.com/sagernet/sing-box/common/sniff"
 	"github.com/sagernet/sing-box/common/taskmonitor"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
@@ -18,6 +21,7 @@ import (
 	R "github.com/sagernet/sing-box/route/rule"
 	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
+	M "github.com/sagernet/sing/common/metadata"
 	"github.com/sagernet/sing/common/task"
 	"github.com/sagernet/sing/contrab/freelru"
 	"github.com/sagernet/sing/contrab/maphash"
@@ -53,6 +57,11 @@ type Router struct {
 	pauseManager                  pause.Manager
 	trackers                      []adapter.ConnectionTracker
 	platformInterface             adapter.PlatformInterface
+
+	quicSniffCache      *expiringmap.Map[quicSniffCacheKey, quicSniffEntry]
+	quicSniffGeneration atomic.Uint64
+	quicSniffAccess     sync.Mutex
+	quicSniffActive     map[quicSniffCacheKey]*quicSniffEntry
 }
 
 func NewRouter(ctx context.Context, logFactory log.Factory, options option.RouteOptions, dnsOptions option.DNSOptions) *Router {
@@ -143,6 +152,11 @@ func (r *Router) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	monitor := taskmonitor.New(r.logger, C.StartTimeout)
 	switch stage {
 	case adapter.StartStateInitialize:
+		r.quicSniffCache = expiringmap.NewWithLimit[quicSniffCacheKey, quicSniffEntry](quicSniffCacheTTL, quicSniffCacheMaxEntries)
+		scope.Add(func() error {
+			r.quicSniffCache.Close()
+			return nil
+		})
 		for _, ruleSet := range r.ruleSets {
 			scope.Add(ruleSet.Close)
 		}
@@ -325,4 +339,127 @@ func (r *Router) ResetNetwork() {
 	if r.processSearcher != nil {
 		r.processSearcher.ResetCache()
 	}
+	if r.quicSniffCache != nil {
+		r.quicSniffAccess.Lock()
+		r.quicSniffGeneration.Add(1)
+		r.quicSniffCache.Clear()
+		r.quicSniffActive = nil
+		r.quicSniffAccess.Unlock()
+	}
+}
+
+const (
+	quicSniffCacheTTL        = 5 * time.Minute
+	quicSniffCacheMaxEntries = 4096
+)
+
+type quicSniffCacheKey struct {
+	inbound     string
+	user        string
+	source      M.Socksaddr
+	destination M.Socksaddr
+}
+
+type quicSniffEntry struct {
+	domain     string
+	client     string
+	generation uint64
+}
+
+func newQUICSniffCacheKey(metadata *adapter.InboundContext, destination M.Socksaddr) quicSniffCacheKey {
+	return quicSniffCacheKey{
+		inbound:     metadata.Inbound,
+		user:        metadata.User,
+		source:      metadata.Source.Unwrap(),
+		destination: destination.Unwrap(),
+	}
+}
+
+func (k quicSniffCacheKey) valid() bool {
+	return k.source.IsValid() && k.source.Port != 0 && !k.source.Addr.IsUnspecified() &&
+		k.destination.IsValid() && k.destination.Port != 0 && !k.destination.Addr.IsUnspecified()
+}
+
+func (r *Router) recordQUICSniff(metadata *adapter.InboundContext) {
+	if metadata.Protocol != C.ProtocolQUIC || r.quicSniffCache == nil {
+		return
+	}
+	key := newQUICSniffCacheKey(metadata, metadata.Destination)
+	if !key.valid() {
+		return
+	}
+	r.quicSniffAccess.Lock()
+	defer r.quicSniffAccess.Unlock()
+	if metadata.SniffGeneration != r.quicSniffGeneration.Load() {
+		return
+	}
+	delete(r.quicSniffActive, key)
+	if metadata.SniffError != nil {
+		r.quicSniffCache.Delete(key)
+		return
+	}
+	entry := quicSniffEntry{
+		domain:     metadata.Domain,
+		client:     metadata.Client,
+		generation: metadata.SniffGeneration,
+	}
+	if r.quicSniffCache.Store(key, entry) {
+		metadata.SniffDestination = metadata.Destination
+		metadata.SniffDomain = entry.domain
+	}
+}
+
+func (r *Router) restoreQUICSniff(ctx context.Context, metadata *adapter.InboundContext, snifferNames []string, packet []byte) bool {
+	if len(snifferNames) > 0 && !slices.Contains(snifferNames, C.ProtocolQUIC) {
+		return false
+	}
+	if r.quicSniffCache == nil || !sniff.IsQUICShortHeader(packet) {
+		return false
+	}
+	key := newQUICSniffCacheKey(metadata, metadata.Destination)
+	if !key.valid() || metadata.SniffGeneration != r.quicSniffGeneration.Load() {
+		return false
+	}
+	if len(snifferNames) > 0 {
+		var probe adapter.InboundContext
+		if !slices.Contains(snifferNames, C.ProtocolDNS) && sniff.DomainNameQuery(ctx, &probe, packet) == nil ||
+			!slices.Contains(snifferNames, C.ProtocolTailscaleDisco) && sniff.TailscaleDisco(ctx, &probe, packet) == nil ||
+			!slices.Contains(snifferNames, C.ProtocolBitTorrent) && sniff.UTP(ctx, &probe, packet) == nil ||
+			!slices.Contains(snifferNames, C.ProtocolNTP) && sniff.NTP(ctx, &probe, packet) == nil {
+			return false
+		}
+	}
+	entry, loaded := r.quicSniffCache.LoadAndRefresh(key)
+	if !loaded || entry.generation != metadata.SniffGeneration {
+		return false
+	}
+	metadata.Protocol = C.ProtocolQUIC
+	if entry.domain != "" {
+		metadata.Domain = entry.domain
+	}
+	metadata.Client = entry.client
+	metadata.SniffDestination = metadata.Destination
+	metadata.SniffDomain = entry.domain
+	if entry.domain != "" && entry.client != "" {
+		r.logger.DebugContext(ctx, "restored QUIC sniff from cache: domain: ", entry.domain, ", client: ", entry.client)
+	} else if entry.domain != "" {
+		r.logger.DebugContext(ctx, "restored QUIC sniff from cache: domain: ", entry.domain)
+	} else if entry.client != "" {
+		r.logger.DebugContext(ctx, "restored QUIC sniff from cache: client: ", entry.client)
+	} else {
+		r.logger.DebugContext(ctx, "restored QUIC sniff from cache")
+	}
+	return true
+}
+
+func (r *Router) refreshQUICSniff(key quicSniffCacheKey, entry *quicSniffEntry) {
+	r.quicSniffAccess.Lock()
+	defer r.quicSniffAccess.Unlock()
+	if entry == nil || r.quicSniffActive[key] != entry {
+		return
+	}
+	delete(r.quicSniffActive, key)
+	r.quicSniffCache.StoreIf(key, *entry, func(current quicSniffEntry, loaded bool) bool {
+		return !loaded || current == *entry
+	})
 }

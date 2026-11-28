@@ -162,6 +162,9 @@ func (r *Router) routeConnection(ctx context.Context, conn net.Conn, metadata ad
 	}
 	metadata.RouteOutbound = selectedOutbound.Tag()
 	metadata.OutboundChain = chain
+	if len(r.trackers) > 0 {
+		metadata.TrackDestinationIP()
+	}
 	for _, tracker := range r.trackers {
 		conn = tracker.RoutedConnection(ctx, conn, metadata, selectedRule, selectedOutbound)
 	}
@@ -335,12 +338,16 @@ func (r *Router) routePacketConnection(ctx context.Context, conn N.PacketConn, m
 	}
 	metadata.RouteOutbound = selectedOutbound.Tag()
 	metadata.OutboundChain = chain
+	if len(r.trackers) > 0 {
+		metadata.TrackDestinationIP()
+	}
 	for _, tracker := range r.trackers {
 		conn = tracker.RoutedPacketConnection(ctx, conn, metadata, selectedRule, selectedOutbound)
 	}
 	if metadata.FakeIP {
 		conn = newFakeIPNATPacketConn(bufio.NewNetPacketConn(conn), metadata.OriginDestination, metadata.Destination)
 	}
+	onClose = r.wrapQUICSniffIdleCache(metadata, onClose)
 	ctx = interrupt.ContextWithIsExternalConnection(ctx, true)
 	onClose = registerInterrupt(chain, conn, onClose)
 	outbound := chain[len(chain)-1]
@@ -350,6 +357,36 @@ func (r *Router) routePacketConnection(ctx context.Context, conn N.PacketConn, m
 		r.connection.NewPacketConnection(ctx, outbound, conn, metadata, onClose)
 	}
 	return nil
+}
+
+func (r *Router) wrapQUICSniffIdleCache(metadata adapter.InboundContext, onClose N.CloseHandlerFunc) N.CloseHandlerFunc {
+	if metadata.Protocol != C.ProtocolQUIC || metadata.SniffError != nil || !metadata.SniffDestination.IsValid() || r.quicSniffCache == nil {
+		return onClose
+	}
+	key := newQUICSniffCacheKey(&metadata, metadata.SniffDestination)
+	entry := quicSniffEntry{
+		domain:     metadata.SniffDomain,
+		client:     metadata.Client,
+		generation: metadata.SniffGeneration,
+	}
+	r.quicSniffAccess.Lock()
+	defer r.quicSniffAccess.Unlock()
+	if current, loaded := r.quicSniffCache.Load(key); !loaded || current != entry {
+		return onClose
+	}
+	if len(r.quicSniffActive) >= quicSniffCacheMaxEntries && r.quicSniffActive[key] == nil {
+		return onClose
+	}
+	if r.quicSniffActive == nil {
+		r.quicSniffActive = make(map[quicSniffCacheKey]*quicSniffEntry)
+	}
+	r.quicSniffActive[key] = &entry
+	return func(err error) {
+		r.refreshQUICSniff(key, &entry)
+		if onClose != nil {
+			onClose(err)
+		}
+	}
 }
 
 func (r *Router) PreMatch(metadata adapter.InboundContext, firstPacket []byte) adapter.PreMatchResult {
@@ -389,27 +426,8 @@ func (r *Router) PreMatch(metadata adapter.InboundContext, firstPacket []byte) a
 			if slices.Equal(metadata.SnifferNames, action.SnifferNames) && metadata.SniffError != nil {
 				continue
 			}
-			packetSniffers := action.PacketSniffers
-			if len(packetSniffers) == 0 {
-				packetSniffers = defaultPacketSniffers
-			}
-			sniffErr := sniff.PeekPacket(ctx, &metadata, firstPacket, packetSniffers...)
-			metadata.SnifferNames = action.SnifferNames
-			metadata.SniffError = sniffErr
-			if sniffErr != nil {
-				if errors.Is(sniffErr, sniff.ErrNeedMoreData) {
-					return continueResult
-				}
-				continue
-			}
-			if metadata.Domain != "" && metadata.Client != "" {
-				r.logger.DebugContext(ctx, "sniffed packet protocol: ", metadata.Protocol, ", domain: ", metadata.Domain, ", client: ", metadata.Client)
-			} else if metadata.Domain != "" {
-				r.logger.DebugContext(ctx, "sniffed packet protocol: ", metadata.Protocol, ", domain: ", metadata.Domain)
-			} else if metadata.Client != "" {
-				r.logger.DebugContext(ctx, "sniffed packet protocol: ", metadata.Protocol, ", client: ", metadata.Client)
-			} else {
-				r.logger.DebugContext(ctx, "sniffed packet protocol: ", metadata.Protocol)
+			if err := r.sniffPacket(ctx, &metadata, action, firstPacket); errors.Is(err, sniff.ErrNeedMoreData) {
+				return continueResult
 			}
 		case *R.RuleActionRouteOptions:
 			applyRouteOptionsOverride(&metadata, action)
@@ -550,13 +568,19 @@ func (r *Router) preMatchFlow(ctx context.Context, metadata *adapter.InboundCont
 	}
 	metadata.OutboundChain = chain
 	metadataCopy := *metadata
+	if metadataCopy.Destination.IsDomain() && result.Destination.IsValid() {
+		metadataCopy.DestinationAddresses = []netip.Addr{result.Destination.Addr()}
+	}
 	result.NewTracker = func() tun.FlowTracker {
 		r.logger.InfoContext(ctx, "pre-match: forward ", metadataCopy.Network, " connection from ", metadataCopy.Source, " to ", metadataCopy.Destination, " via outbound/", outbound.Type(), "[", outbound.Tag(), "]")
-		flowTrackers := make([]tun.FlowTracker, 0, len(r.trackers)+2)
+		flowTrackers := make([]tun.FlowTracker, 0, len(r.trackers)+3)
 		flowTrackers = append(flowTrackers, adapter.NewFlowLogger(ctx, r.logger))
 		flowInterrupter := newFlowInterrupter(chain)
 		if flowInterrupter != nil {
 			flowTrackers = append(flowTrackers, flowInterrupter)
+		}
+		if onClose := r.wrapQUICSniffIdleCache(metadataCopy, nil); onClose != nil {
+			flowTrackers = append(flowTrackers, &flowCloseCallback{onClose: N.OnceClose(onClose)})
 		}
 		for _, tracker := range r.trackers {
 			flowTracker := tracker.RoutedFlow(ctx, metadataCopy, matchedRule, outbound)
@@ -573,6 +597,11 @@ func (r *Router) preMatchFlow(ctx context.Context, metadata *adapter.InboundCont
 }
 
 func (r *Router) prepareMatchMetadata(ctx context.Context, metadata *adapter.InboundContext) error {
+	if metadata.Network == N.NetworkUDP {
+		metadata.SniffGeneration = r.quicSniffGeneration.Load()
+		metadata.SniffDestination = M.Socksaddr{}
+		metadata.SniffDomain = ""
+	}
 	r.searchProcessInfo(ctx, metadata)
 	if r.neighborResolver != nil && metadata.SourceMACAddress == nil && metadata.Source.Addr.IsValid() {
 		mac, macFound := r.neighborResolver.LookupMAC(metadata.Source.Addr)
@@ -791,49 +820,21 @@ func (r *Router) actionSniff(
 		defer func() {
 			metadata.SniffContext = nil
 		}()
-		quicMoreData := func() bool {
-			return slices.Equal(metadata.SnifferNames, action.SnifferNames) && errors.Is(metadata.SniffError, sniff.ErrNeedMoreData)
-		}
-		var packetSniffers []sniff.PacketSniffer
-		if len(action.PacketSniffers) > 0 {
-			packetSniffers = action.PacketSniffers
-		} else {
-			packetSniffers = defaultPacketSniffers
-		}
 		sniffTimeout := C.ReadPayloadTimeout
 		if action.Timeout > 0 {
 			sniffTimeout = action.Timeout
 		}
 		deadline := time.Now().Add(sniffTimeout)
-		var err error
 		for _, packetBuffer := range inputPacketBuffers {
-			if quicMoreData() {
-				err = sniff.PeekPacket(
-					ctx,
-					metadata,
-					packetBuffer.Buffer.Bytes(),
-					sniff.QUICClientHello,
-				)
-			} else {
-				err = sniff.PeekPacket(
-					ctx, metadata,
-					packetBuffer.Buffer.Bytes(),
-					packetSniffers...,
-				)
+			if !errors.Is(r.sniffPacket(ctx, metadata, action, packetBuffer.Buffer.Bytes()), sniff.ErrNeedMoreData) {
+				return
 			}
-			metadata.SnifferNames = action.SnifferNames
-			metadata.SniffError = err
-			if errors.Is(err, sniff.ErrNeedMoreData) {
-				// TODO: replace with generic message when there are more multi-packet protocols
-				r.logger.DebugContext(ctx, "attempt to sniff fragmented QUIC client hello")
-				continue
-			}
-			goto finally
 		}
 		for len(inputPacketBuffers)+len(packetBuffers) < maxSniffPacketBuffers {
 			var (
 				sniffBuffer = buf.NewPacket()
 				destination M.Socksaddr
+				err         error
 				done        = make(chan struct{})
 			)
 			go func() {
@@ -853,53 +854,63 @@ func (r *Router) actionSniff(
 				sniffBuffer.Release()
 				if !E.IsTimeout(err) {
 					fatalErr = err
-					return
 				}
-			} else {
-				if quicMoreData() {
-					err = sniff.PeekPacket(
-						ctx,
-						metadata,
-						sniffBuffer.Bytes(),
-						sniff.QUICClientHello,
-					)
-				} else {
-					err = sniff.PeekPacket(
-						ctx, metadata,
-						sniffBuffer.Bytes(),
-						packetSniffers...,
-					)
-				}
-				packetBuffer := N.NewPacketBuffer()
-				*packetBuffer = N.PacketBuffer{
-					Buffer:      sniffBuffer,
-					Destination: destination,
-				}
-				packetBuffers = append(packetBuffers, packetBuffer)
-				metadata.SnifferNames = action.SnifferNames
-				metadata.SniffError = err
-				if errors.Is(err, sniff.ErrNeedMoreData) {
-					// TODO: replace with generic message when there are more multi-packet protocols
-					r.logger.DebugContext(ctx, "attempt to sniff fragmented QUIC client hello")
-					continue
-				}
+				return
 			}
-			goto finally
-		}
-	finally:
-		if err == nil {
-			if metadata.Domain != "" && metadata.Client != "" {
-				r.logger.DebugContext(ctx, "sniffed packet protocol: ", metadata.Protocol, ", domain: ", metadata.Domain, ", client: ", metadata.Client)
-			} else if metadata.Domain != "" {
-				r.logger.DebugContext(ctx, "sniffed packet protocol: ", metadata.Protocol, ", domain: ", metadata.Domain)
-			} else if metadata.Client != "" {
-				r.logger.DebugContext(ctx, "sniffed packet protocol: ", metadata.Protocol, ", client: ", metadata.Client)
-			} else {
-				r.logger.DebugContext(ctx, "sniffed packet protocol: ", metadata.Protocol)
+			packetBuffer := N.NewPacketBuffer()
+			*packetBuffer = N.PacketBuffer{
+				Buffer:      sniffBuffer,
+				Destination: destination,
+			}
+			packetBuffers = append(packetBuffers, packetBuffer)
+			if !errors.Is(r.sniffPacket(ctx, metadata, action, sniffBuffer.Bytes()), sniff.ErrNeedMoreData) {
+				return
 			}
 		}
 	}
 	return
+}
+
+func (r *Router) sniffPacket(ctx context.Context, metadata *adapter.InboundContext, action *R.RuleActionSniff, packet []byte) error {
+	fragmented := slices.Equal(metadata.SnifferNames, action.SnifferNames) && errors.Is(metadata.SniffError, sniff.ErrNeedMoreData)
+	packetSniffers := action.PacketSniffers
+	if fragmented {
+		packetSniffers = []sniff.PacketSniffer{sniff.QUICClientHello}
+	} else if len(packetSniffers) == 0 {
+		packetSniffers = defaultPacketSniffers
+	}
+	fallbackDomain := metadata.Domain
+	metadata.Domain = ""
+	err := sniff.PeekPacket(ctx, metadata, packet, packetSniffers...)
+	metadata.SnifferNames = action.SnifferNames
+	metadata.SniffError = err
+	needMoreData := errors.Is(err, sniff.ErrNeedMoreData)
+	if err == nil || !fragmented && needMoreData {
+		r.recordQUICSniff(metadata)
+	}
+	if metadata.Domain == "" {
+		metadata.Domain = fallbackDomain
+	}
+	if needMoreData {
+		// TODO: replace with generic message when there are more multi-packet protocols
+		r.logger.DebugContext(ctx, "attempt to sniff fragmented QUIC client hello")
+		return err
+	} else if err != nil {
+		if fragmented || !r.restoreQUICSniff(ctx, metadata, action.SnifferNames, packet) {
+			return err
+		}
+		metadata.SniffError = nil
+	}
+	if metadata.Domain != "" && metadata.Client != "" {
+		r.logger.DebugContext(ctx, "sniffed packet protocol: ", metadata.Protocol, ", domain: ", metadata.Domain, ", client: ", metadata.Client)
+	} else if metadata.Domain != "" {
+		r.logger.DebugContext(ctx, "sniffed packet protocol: ", metadata.Protocol, ", domain: ", metadata.Domain)
+	} else if metadata.Client != "" {
+		r.logger.DebugContext(ctx, "sniffed packet protocol: ", metadata.Protocol, ", client: ", metadata.Client)
+	} else {
+		r.logger.DebugContext(ctx, "sniffed packet protocol: ", metadata.Protocol)
+	}
+	return nil
 }
 
 func (r *Router) actionResolve(ctx context.Context, metadata *adapter.InboundContext, action *R.RuleActionResolve) error {

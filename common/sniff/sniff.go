@@ -44,25 +44,27 @@ func PeekStream(ctx context.Context, metadata *adapter.InboundContext, conn net.
 	}
 	deadline := time.Now().Add(timeout)
 	var sniffError error
-	for i := 0; ; i++ {
-		err := conn.SetReadDeadline(deadline)
-		if err != nil {
-			return E.Cause(err, "set read deadline")
-		}
-		_, err = buffer.ReadOnceFrom(conn)
-		_ = conn.SetReadDeadline(time.Time{})
-		if err != nil {
-			if i > 0 {
-				break
+	for {
+		if len(buffers) == 0 || sniffError != nil {
+			err := conn.SetReadDeadline(deadline)
+			if err != nil {
+				return E.Cause(err, "set read deadline")
 			}
-			return E.Cause(err, "read payload")
+			n, err := buffer.ReadOnceFrom(conn)
+			_ = conn.SetReadDeadline(time.Time{})
+			if err != nil && n == 0 {
+				if sniffError != nil {
+					return sniffError
+				}
+				return E.Cause(err, "read payload")
+			}
 		}
 		sniffError = nil
 		for _, sniffer := range sniffers {
 			reader := io.MultiReader(common.Map(append(buffers, buffer), func(it *buf.Buffer) io.Reader {
 				return bytes.NewReader(it.Bytes())
 			})...)
-			err = sniffer(ctx, metadata, reader)
+			err := sniffer(ctx, metadata, reader)
 			if err == nil {
 				return nil
 			}
